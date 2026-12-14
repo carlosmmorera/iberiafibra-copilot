@@ -4,7 +4,9 @@ ARG PACKAGE_NAME
 WORKDIR /workspace
 
 ENV UV_COMPILE_BYTECODE=1 \
-    UV_LINK_MODE=copy
+    UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=never \
+    UV_PROJECT_ENVIRONMENT=/app/.venv
 
 COPY pyproject.toml uv.lock ./
 COPY libs/security/pyproject.toml ./libs/security/pyproject.toml
@@ -24,11 +26,11 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 FROM python:3.12-slim-bookworm AS runtime
 ARG SERVICE_PATH
-ARG APP_CMD="uvicorn app.main:app --host 0.0.0.0 --port \${PORT:-8080}"
+ARG APP_CMD="python -m uvicorn app.main:app --host 0.0.0.0 --port \${PORT:-8080}"
 WORKDIR /app
 
 RUN groupadd -r appuser && useradd -r -g appuser appuser
-COPY --from=builder --chown=appuser:appuser /workspace/.venv /app/.venv
+COPY --from=builder --chown=appuser:appuser /app/.venv /app/.venv
 COPY --from=builder --chown=appuser:appuser /workspace/${SERVICE_PATH} /app
 
 ENV PATH="/app/.venv/bin:$PATH" \
@@ -39,4 +41,4 @@ ENV PATH="/app/.venv/bin:$PATH" \
 
 USER appuser
 EXPOSE 8080
-CMD ["sh", "-c", "exec ${APP_CMD}"]
+CMD ["sh", "-c", "eval \"exec ${APP_CMD}\""]

@@ -1,4 +1,3 @@
-# services/orchestrator-adk/app/server.py
 """FastAPI HTTP runtime wrapper for the Google ADK 2.15+ Tactical Orchestrator.
 
 Exposes the ``/assist`` inference endpoint consumed by ``voice-bff`` during *Shadow Copilot*
