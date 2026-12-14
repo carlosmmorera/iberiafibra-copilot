@@ -21,7 +21,6 @@ from typing import Annotated, Any, Final, Literal
 
 import httpx
 import jwt
-from app.config import get_settings
 from copilot_security.auth import OperatorIdentity, OperatorTokenManager
 from copilot_security.pii import PIISanitizer
 from copilot_security.telemetry import (
@@ -35,6 +34,8 @@ from fastmcp.server.dependencies import get_http_headers
 from fastmcp.server.lifespan import lifespan
 from opentelemetry.context import Context
 from pydantic import BaseModel, ConfigDict, Field
+
+from app.config import get_settings
 
 logger = logging.getLogger("iberiafibra.mcp")
 

@@ -27,13 +27,11 @@ import base64
 import binascii
 import json
 import logging
-import os
 from collections.abc import AsyncIterator
 from typing import Any, Final, Literal, Protocol
 
 import google.cloud.pubsub_v1 as pubsub_v1
 import httpx
-from app.config import get_settings
 from copilot_security.auth import OperatorIdentity, OperatorTokenManager, RoleType
 from copilot_security.model_armor import ModelArmorGuard
 from copilot_security.pii import PIISanitizer
@@ -44,6 +42,8 @@ from google.auth.transport.requests import Request as GoogleAuthRequest
 from google.genai import types
 from google.oauth2.id_token import fetch_id_token
 from opentelemetry import propagate
+
+from app.config import get_settings
 
 logger = logging.getLogger("iberiafibra.voice_bff")
 

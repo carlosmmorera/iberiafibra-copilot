@@ -3,10 +3,10 @@ on:
   push:
     branches: [main]
   pull_request:
+    branches: [main]
 
 permissions:
   contents: read
-  id-token: write
 
 env:
   GCP_REGION: ${{ vars.GCP_REGION || 'europe-west1' }}
@@ -29,8 +29,11 @@ jobs:
 
   deploy-gcp:
     needs: quality-and-evals
-    if: github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
       - id: auth

@@ -44,16 +44,13 @@ select = ["E", "F", "I", "B", "UP", "S", "ASYNC"]
 
 [tool.mypy]
 python_version = "3.12"
+plugins = ["pydantic.mypy"]
 strict = true
 warn_unused_ignores = true
 disallow_any_generics = true
 namespace_packages = true
 explicit_package_bases = true
 mypy_path = ["libs/security/src", "libs/contracts/src"]
-
-[[tool.mypy.overrides]]
-module = ["mlflow.*", "lightgbm.*", "google.cloud.*", "google.api_core.*"]
-ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
 module = ["mlflow.*", "lightgbm.*", "sklearn.*", "google.cloud.*", "google.api_core.*"]
