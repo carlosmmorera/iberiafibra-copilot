@@ -33,16 +33,21 @@ from typing import Any, Final, Literal, Protocol
 
 import google.cloud.pubsub_v1 as pubsub_v1
 import httpx
+from app.config import get_settings
 from copilot_security.auth import OperatorIdentity, OperatorTokenManager, RoleType
 from copilot_security.model_armor import ModelArmorGuard
 from copilot_security.pii import PIISanitizer
 from copilot_security.telemetry import init_grafana_otel, record_redacted_llm_span
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from google import genai
+from google.auth.transport.requests import Request as GoogleAuthRequest
 from google.genai import types
+from google.oauth2.id_token import fetch_id_token
 from opentelemetry import propagate
 
 logger = logging.getLogger("iberiafibra.voice_bff")
+
+settings = get_settings()
 
 DEFAULT_LIVE_MODEL: Final[str] = "gemini-3.8-live"
 DEFAULT_ADK_URL: Final[str] = "http://localhost:8003"
@@ -80,35 +85,27 @@ class LiveSessionProtocol(Protocol):
     def receive(self) -> AsyncIterator[Any]: ...
 
 
-def _require_pem_env(var_name: str) -> str:
-    """Load a PEM key from environment variables, expanding escaped newlines."""
-    raw = os.getenv(var_name, "").strip()
-    if not raw:
-        raise RuntimeError(f"Required cryptographic environment variable '{var_name}' is not set.")
-    return raw.replace("\\n", "\n")
-
-
 app = FastAPI(title="IberiaFibra Voice BFF", version="1.0.0")
 tracer = init_grafana_otel("iberiafibra-voice-bff")
 
-PRIVATE_KEY_PEM: Final[str] = _require_pem_env("OPERATOR_JWT_PRIVATE_KEY")
-PUBLIC_KEY_PEM: Final[str] = _require_pem_env("OPERATOR_JWT_PUBLIC_KEY")
+PRIVATE_KEY_PEM: Final[str] = settings.operator_jwt_private_key
+PUBLIC_KEY_PEM: Final[str] = settings.operator_jwt_public_key
 
 token_manager = OperatorTokenManager(
     public_key_pem=PUBLIC_KEY_PEM,
     private_key_pem=PRIVATE_KEY_PEM,
 )
 armor = ModelArmorGuard(
-    project_id=os.getenv("GOOGLE_CLOUD_PROJECT", "local-mvp"),
-    location=os.getenv("MODEL_ARMOR_LOCATION", "europe-west4"),
-    template_id=os.getenv("MODEL_ARMOR_TEMPLATE", "iberiafibra-guardrail"),
-    enabled=os.getenv("ENABLE_MODEL_ARMOR", "false").lower() == "true",
+    project_id=settings.google_cloud_project,
+    location=settings.model_armor_location,
+    template_id=settings.model_armor_template,
+    enabled=settings.enable_model_armor,
 )
 sanitizer = PIISanitizer(
-    project_id=os.getenv("GOOGLE_CLOUD_PROJECT", "local-mvp"),
-    kms_key_name=os.getenv("KMS_FPE_KEY", ""),
-    wrapped_key_b64=os.getenv("DLP_WRAPPED_KEY_B64", ""),
-    enable_remote_dlp=os.getenv("ENABLE_REMOTE_DLP", "false").lower() == "true",
+    project_id=settings.google_cloud_project,
+    kms_key_name=settings.kms_fpe_key,
+    wrapped_key_b64=settings.dlp_wrapped_key_b64,
+    enable_remote_dlp=settings.enable_remote_dlp,
 )
 
 _pubsub_publisher: pubsub_v1.PublisherClient | None = None
@@ -139,7 +136,7 @@ class CallSessionState:
 
 def _sync_publish_pubsub(payload_bytes: bytes) -> None:
     """Publish a serialized JSON payload synchronously to the ``call-events`` topic."""
-    project_id = os.getenv("GOOGLE_CLOUD_PROJECT", "")
+    project_id = settings.google_cloud_project
     if not project_id:
         logger.warning("Skipping Pub/Sub publish: GOOGLE_CLOUD_PROJECT is not configured.")
         return
@@ -154,7 +151,7 @@ async def _publish_zero_acw_event(state: CallSessionState) -> None:
         return
     state.acw_published = True
 
-    if os.getenv("ENABLE_PUBSUB", "false").lower() != "true":
+    if not settings.enable_pubsub:
         return
 
     redacted_lines = [sanitizer.redact_local(line) for line in state.transcript_window]
@@ -182,9 +179,13 @@ async def _publish_zero_acw_event(state: CallSessionState) -> None:
 
 async def _query_adk_copilot(state: CallSessionState, text_turn: str) -> dict[str, Any]:
     """Query the Google ADK tactical orchestrator and return its structured response."""
-    adk_url = os.getenv("ADK_ORCHESTRATOR_URL", DEFAULT_ADK_URL).rstrip("/")
+    adk_url = settings.adk_orchestrator_url.rstrip("/")
     headers: dict[str, str] = {"Content-Type": "application/json"}
     propagate.inject(headers)
+
+    if settings.use_gcp_iam_tokens:
+        iam_token = await asyncio.to_thread(fetch_id_token, GoogleAuthRequest(), adk_url)
+        headers["Authorization"] = f"Bearer {iam_token}"
 
     async with httpx.AsyncClient(timeout=10.0) as client:
         resp = await client.post(
@@ -201,9 +202,7 @@ async def _query_adk_copilot(state: CallSessionState, text_turn: str) -> dict[st
         )
         resp.raise_for_status()
         data = resp.json()
-        if isinstance(data, dict):
-            return data
-        return {"suggestion": str(data)}
+        return data if isinstance(data, dict) else {"suggestion": str(data)}
 
 
 def _normalize_role(raw_role: str) -> RoleType:
@@ -234,8 +233,8 @@ async def healthz() -> dict[str, Any]:
     """Cloud Run readiness and liveness probe."""
     return {
         "status": "healthy",
-        "live_model": os.getenv("GEMINI_LIVE_MODEL", DEFAULT_LIVE_MODEL),
-        "adk_url": os.getenv("ADK_ORCHESTRATOR_URL", DEFAULT_ADK_URL),
+        "live_model": settings.gemini_live_model,
+        "adk_url": settings.adk_orchestrator_url,
         "model_armor_enabled": armor.enabled,
         "remote_dlp_enabled": sanitizer.enable_remote_dlp,
     }
@@ -274,9 +273,9 @@ async def operator_voice_ws(websocket: WebSocket, session_id: str) -> None:
         }
     )
 
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    live_model = os.getenv("GEMINI_LIVE_MODEL", DEFAULT_LIVE_MODEL)
-    live_enabled = os.getenv("ENABLE_LIVE_VOICE", "true").lower() == "true"
+    api_key = settings.gemini_api_key.strip()
+    live_model = settings.gemini_live_model
+    live_enabled = settings.enable_live_voice
     client = genai.Client(api_key=api_key) if (api_key and live_enabled) else None
 
     async def handle_upstream_only() -> None:
