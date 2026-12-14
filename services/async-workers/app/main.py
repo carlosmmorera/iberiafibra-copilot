@@ -39,7 +39,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 logger = logging.getLogger("iberiafibra.async_workers")
 
-DEFAULT_REGION: Final[str] = "europe-southwest1"
+DEFAULT_REGION: Final[str] = "europe-west1"
 DEFAULT_QUEUE_NAME: Final[str] = "post-call-followups"
 DEFAULT_FCR_DELAY_HOURS: Final[int] = 24
 TASK_ID_SANITIZE_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9_-]")

@@ -101,6 +101,7 @@ async def _mcp_lifespan(_server: FastMCP) -> AsyncIterator[dict[str, Any]]:
 
 
 mcp = FastMCP(name="iberiafibra-mcp-suite", lifespan=_mcp_lifespan)
+app = mcp.http_app()
 
 
 def _get_header_case_insensitive(headers: Mapping[str, str], target_name: str) -> str:

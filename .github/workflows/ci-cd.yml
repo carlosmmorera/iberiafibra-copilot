@@ -8,6 +8,9 @@ permissions:
   contents: read
   id-token: write
 
+env:
+  GCP_REGION: ${{ vars.GCP_REGION || 'europe-west1' }}
+
 jobs:
   quality-and-evals:
     runs-on: ubuntu-latest
@@ -36,14 +39,28 @@ jobs:
           workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
           service_account: ${{ secrets.GCP_DEPLOYER_SA }}
       - uses: google-github-actions/setup-gcloud@v2
-      - run: gcloud auth configure-docker europe-southwest1-docker.pkg.dev --quiet
+      - run: gcloud auth configure-docker "${GCP_REGION}-docker.pkg.dev" --quiet
       - run: |
+          PROJECT_ID="${{ vars.GCP_PROJECT_ID }}"
+          if [ -z "${PROJECT_ID}" ]; then
+            PROJECT_ID="${GCP_PROJECT}"
+          fi
+
           for svc in voice-bff orchestrator-adk specialist-langgraph mcp-servers async-workers; do
-            IMAGE="europe-southwest1-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/copilot-services/${svc}:${{ github.sha }}"
+            IMAGE="${GCP_REGION}-docker.pkg.dev/${PROJECT_ID}/copilot-services/${svc}:${{ github.sha }}"
             docker build -f services/Dockerfile.base \
               --build-arg SERVICE_PATH="services/${svc}" \
               --build-arg PACKAGE_NAME="${svc}" \
               -t "${IMAGE}" .
             docker push "${IMAGE}"
-            gcloud run deploy "${svc}" --image="${IMAGE}" --region=europe-southwest1 --no-allow-unauthenticated
+            gcloud run services update "${svc}" \
+              --image="${IMAGE}" \
+              --region="${GCP_REGION}" \
+              --quiet
           done
+
+          WORKER_URL=$(gcloud run services describe async-workers --region="${GCP_REGION}" --format='value(status.url)')
+          gcloud run services update async-workers \
+            --region="${GCP_REGION}" \
+            --update-env-vars="WORKER_PUBLIC_URL=${WORKER_URL}" \
+            --quiet

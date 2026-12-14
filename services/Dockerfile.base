@@ -1,4 +1,3 @@
-# services/Dockerfile.base
 FROM ghcr.io/astral-sh/uv:0.5-python3.12-bookworm-slim AS builder
 ARG SERVICE_PATH
 ARG PACKAGE_NAME
@@ -21,7 +20,7 @@ COPY libs ./libs
 COPY ${SERVICE_PATH} ./${SERVICE_PATH}
 
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev --package ${PACKAGE_NAME}
+    uv sync --frozen --no-dev --no-editable --package ${PACKAGE_NAME}
 
 FROM python:3.12-slim-bookworm AS runtime
 ARG SERVICE_PATH

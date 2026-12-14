@@ -18,6 +18,8 @@ Architecture & Security Highlights:
        during active complaints and EU AI Act Art. 50 Tactical Delegation guidance.
 """
 
+import asyncio
+import httpx
 import logging
 import os
 import threading
@@ -116,6 +118,13 @@ def _mcp_header_provider(ctx: ReadonlyContext) -> dict[str, str]:
         headers["traceparent"] = str(traceparent)
 
     return headers
+
+
+async def _inject_a2a_iam_auth(request: httpx.Request) -> None:
+    if os.getenv("USE_GCP_IAM_TOKENS", "false").lower() == "true":
+        audience = f"{request.url.scheme}://{request.url.host}"
+        token = await asyncio.to_thread(_get_cached_iam_id_token, audience)
+        request.headers["Authorization"] = f"Bearer {token}"
 
 
 def enforce_identity_before_tool(
@@ -223,6 +232,11 @@ def build_orchestrator_agent() -> tuple[McpToolset, RemoteA2aAgent, LlmAgent]:
         header_provider=_mcp_header_provider,
     )
 
+    a2a_http_client = httpx.AsyncClient(
+        timeout=15.0,
+        event_hooks={"request": [_inject_a2a_iam_auth]},
+    )
+
     specialist = RemoteA2aAgent(
         name="iberiafibra_diagnostic_specialist",
         description=(
@@ -231,6 +245,7 @@ def build_orchestrator_agent() -> tuple[McpToolset, RemoteA2aAgent, LlmAgent]:
             "retention/portability compliance."
         ),
         agent_card=f"{langgraph_a2a_url}{AGENT_CARD_WELL_KNOWN_PATH}",
+        httpx_client=a2a_http_client,
     )
 
     orchestrator = LlmAgent(

@@ -32,6 +32,8 @@ from collections.abc import AsyncIterator
 from typing import Any, Final, Literal, Protocol
 
 import google.cloud.pubsub_v1 as pubsub_v1
+from google.auth.transport.requests import Request as GoogleAuthRequest
+from google.oauth2.id_token import fetch_id_token
 import httpx
 from copilot_security.auth import OperatorIdentity, OperatorTokenManager, RoleType
 from copilot_security.model_armor import ModelArmorGuard
@@ -186,6 +188,10 @@ async def _query_adk_copilot(state: CallSessionState, text_turn: str) -> dict[st
     headers: dict[str, str] = {"Content-Type": "application/json"}
     propagate.inject(headers)
 
+    if os.getenv("USE_GCP_IAM_TOKENS", "false").lower() == "true":
+        iam_token = await asyncio.to_thread(fetch_id_token, GoogleAuthRequest(), adk_url)
+        headers["Authorization"] = f"Bearer {iam_token}"
+
     async with httpx.AsyncClient(timeout=10.0) as client:
         resp = await client.post(
             f"{adk_url}/assist",
@@ -201,9 +207,7 @@ async def _query_adk_copilot(state: CallSessionState, text_turn: str) -> dict[st
         )
         resp.raise_for_status()
         data = resp.json()
-        if isinstance(data, dict):
-            return data
-        return {"suggestion": str(data)}
+        return data if isinstance(data, dict) else {"suggestion": str(data)}
 
 
 def _normalize_role(raw_role: str) -> RoleType:

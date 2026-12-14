@@ -1,0 +1,402 @@
+resource "google_service_account" "copilot_runtime" {
+  account_id   = "copilot-runtime-sa"
+  display_name = "IberiaFibra Copilot Runtime SA"
+
+  depends_on = [google_project_service.enabled_apis]
+}
+
+resource "google_project_iam_member" "runtime_roles" {
+  for_each = toset([
+    "roles/secretmanager.secretAccessor",
+    "roles/cloudkms.cryptoKeyEncrypterDecrypter",
+    "roles/dlp.user",
+    "roles/pubsub.publisher",
+    "roles/cloudtasks.enqueuer",
+    "roles/modelarmor.user",
+    "roles/datastore.user",
+    "roles/run.invoker",
+  ])
+
+  project = var.project_id
+  role    = each.value
+  member  = "serviceAccount:${google_service_account.copilot_runtime.email}"
+}
+
+resource "google_service_account" "pubsub_invoker" {
+  account_id   = "pubsub-push-invoker"
+  display_name = "Pub/Sub Push OIDC Invoker"
+
+  depends_on = [google_project_service.enabled_apis]
+}
+
+resource "google_project_iam_member" "pubsub_invoker_run" {
+  project = var.project_id
+  role    = "roles/run.invoker"
+  member  = "serviceAccount:${google_service_account.pubsub_invoker.email}"
+}
+
+locals {
+  bootstrap_image = "us-docker.pkg.dev/cloudrun/container/hello"
+}
+
+# FastMCP (network, billing, knowledge, crm-bridge)
+resource "google_cloud_run_v2_service" "mcp_servers" {
+  name     = "mcp-servers"
+  location = var.region
+  ingress  = "INGRESS_TRAFFIC_ALL"
+  labels   = local.common_labels
+
+  template {
+    service_account = google_service_account.copilot_runtime.email
+
+    scaling {
+      min_instance_count = 0
+      max_instance_count = 2
+    }
+
+    containers {
+      image = local.bootstrap_image
+
+      env {
+        name  = "GOOGLE_CLOUD_PROJECT"
+        value = var.project_id
+      }
+      env {
+        name  = "GCP_REGION"
+        value = var.region
+      }
+      env {
+        name  = "ENABLE_REMOTE_DLP"
+        value = "true"
+      }
+      env {
+        name  = "KMS_FPE_KEY"
+        value = google_kms_crypto_key.fpe_key.id
+      }
+      env {
+        name = "DLP_WRAPPED_KEY_B64"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.dlp_wrapped_key.secret_id
+            version = "latest"
+          }
+        }
+      }
+      env {
+        name = "OPERATOR_JWT_PUBLIC_KEY"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.operator_jwt_public.secret_id
+            version = "latest"
+          }
+        }
+      }
+    }
+  }
+
+  lifecycle {
+    ignore_changes = [
+      template[0].containers[0].image,
+      client,
+      client_version,
+    ]
+  }
+
+  depends_on = [
+    google_project_service.enabled_apis,
+    google_secret_manager_secret_version.dlp_wrapped_key_v1,
+    google_secret_manager_secret_version.operator_jwt_public_v1,
+  ]
+}
+
+# LangGraph specialist (A2A v1.0)
+# max_instance_count = 1
+resource "google_cloud_run_v2_service" "specialist_langgraph" {
+  name     = "specialist-langgraph"
+  location = var.region
+  ingress  = "INGRESS_TRAFFIC_ALL"
+  labels   = local.common_labels
+
+  template {
+    service_account = google_service_account.copilot_runtime.email
+
+    scaling {
+      min_instance_count = 0
+      max_instance_count = 1
+    }
+
+    containers {
+      image = local.bootstrap_image
+
+      env {
+        name  = "GOOGLE_CLOUD_PROJECT"
+        value = var.project_id
+      }
+      env {
+        name  = "GCP_REGION"
+        value = var.region
+      }
+    }
+  }
+
+  lifecycle {
+    ignore_changes = [
+      template[0].containers[0].image,
+      client,
+      client_version,
+    ]
+  }
+
+  depends_on = [google_project_service.enabled_apis]
+}
+
+# Google ADK Orchestrator 2.15+
+resource "google_cloud_run_v2_service" "orchestrator_adk" {
+  name     = "orchestrator-adk"
+  location = var.region
+  ingress  = "INGRESS_TRAFFIC_ALL"
+  labels   = local.common_labels
+
+  template {
+    service_account = google_service_account.copilot_runtime.email
+
+    scaling {
+      min_instance_count = 0
+      max_instance_count = 2
+    }
+
+    containers {
+      image = local.bootstrap_image
+
+      env {
+        name  = "GOOGLE_CLOUD_PROJECT"
+        value = var.project_id
+      }
+      env {
+        name  = "GCP_REGION"
+        value = var.region
+      }
+      env {
+        name  = "USE_GCP_IAM_TOKENS"
+        value = "true"
+      }
+      env {
+        name  = "MCP_BILLING_CRM_URL"
+        value = google_cloud_run_v2_service.mcp_servers.uri
+      }
+      env {
+        name  = "LANGGRAPH_A2A_URL"
+        value = google_cloud_run_v2_service.specialist_langgraph.uri
+      }
+    }
+  }
+
+  lifecycle {
+    ignore_changes = [
+      template[0].containers[0].image,
+      client,
+      client_version,
+    ]
+  }
+
+  depends_on = [google_project_service.enabled_apis]
+}
+
+# Async Workers (Zero-ACW Pub/Sub + FCR verifying +24h Cloud Tasks)
+resource "google_cloud_run_v2_service" "async_workers" {
+  name     = "async-workers"
+  location = var.region
+  ingress  = "INGRESS_TRAFFIC_ALL"
+  labels   = local.common_labels
+
+  template {
+    service_account = google_service_account.copilot_runtime.email
+
+    scaling {
+      min_instance_count = 0
+      max_instance_count = 2
+    }
+
+    containers {
+      image = local.bootstrap_image
+
+      env {
+        name  = "GOOGLE_CLOUD_PROJECT"
+        value = var.project_id
+      }
+      env {
+        name  = "GCP_REGION"
+        value = var.region
+      }
+      env {
+        name  = "USE_GCP_IAM_TOKENS"
+        value = "true"
+      }
+      env {
+        name  = "MCP_BILLING_CRM_URL"
+        value = google_cloud_run_v2_service.mcp_servers.uri
+      }
+      env {
+        name  = "CLOUD_TASKS_FCR_QUEUE"
+        value = google_cloud_tasks_queue.post_call_followups.name
+      }
+      env {
+        name  = "CLOUD_TASKS_OIDC_SA_EMAIL"
+        value = google_service_account.copilot_runtime.email
+      }
+      env {
+        name = "OPERATOR_JWT_PRIVATE_KEY"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.operator_jwt_private.secret_id
+            version = "latest"
+          }
+        }
+      }
+      env {
+        name = "OPERATOR_JWT_PUBLIC_KEY"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.operator_jwt_public.secret_id
+            version = "latest"
+          }
+        }
+      }
+    }
+  }
+
+  lifecycle {
+    ignore_changes = [
+      template[0].containers[0].image,
+      client,
+      client_version,
+    ]
+  }
+
+  depends_on = [
+    google_project_service.enabled_apis,
+    google_secret_manager_secret_version.operator_jwt_private_v1,
+    google_secret_manager_secret_version.operator_jwt_public_v1,
+  ]
+}
+
+# Proxy WebSocket Voice BFF
+resource "google_cloud_run_v2_service" "voice_bff" {
+  name     = "voice-bff"
+  location = var.region
+  ingress  = "INGRESS_TRAFFIC_ALL"
+  labels   = local.common_labels
+
+  template {
+    service_account = google_service_account.copilot_runtime.email
+
+    scaling {
+      min_instance_count = 0
+      max_instance_count = 2
+    }
+
+    containers {
+      image = local.bootstrap_image
+
+      env {
+        name  = "GOOGLE_CLOUD_PROJECT"
+        value = var.project_id
+      }
+      env {
+        name  = "GCP_REGION"
+        value = var.region
+      }
+      env {
+        name  = "USE_GCP_IAM_TOKENS"
+        value = "true"
+      }
+      env {
+        name  = "ADK_ORCHESTRATOR_URL"
+        value = google_cloud_run_v2_service.orchestrator_adk.uri
+      }
+      env {
+        name  = "ENABLE_MODEL_ARMOR"
+        value = "true"
+      }
+      env {
+        name  = "MODEL_ARMOR_LOCATION"
+        value = var.model_armor_location
+      }
+      env {
+        name  = "MODEL_ARMOR_TEMPLATE"
+        value = google_model_armor_template.iberiafibra_guardrail.template_id
+      }
+      env {
+        name  = "ENABLE_REMOTE_DLP"
+        value = "true"
+      }
+      env {
+        name  = "KMS_FPE_KEY"
+        value = google_kms_crypto_key.fpe_key.id
+      }
+      env {
+        name  = "ENABLE_PUBSUB"
+        value = "true"
+      }
+      env {
+        name = "DLP_WRAPPED_KEY_B64"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.dlp_wrapped_key.secret_id
+            version = "latest"
+          }
+        }
+      }
+      env {
+        name = "OPERATOR_JWT_PRIVATE_KEY"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.operator_jwt_private.secret_id
+            version = "latest"
+          }
+        }
+      }
+      env {
+        name = "OPERATOR_JWT_PUBLIC_KEY"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.operator_jwt_public.secret_id
+            version = "latest"
+          }
+        }
+      }
+    }
+  }
+
+  lifecycle {
+    ignore_changes = [
+      template[0].containers[0].image,
+      client,
+      client_version,
+    ]
+  }
+
+  depends_on = [
+    google_project_service.enabled_apis,
+    google_secret_manager_secret_version.dlp_wrapped_key_v1,
+    google_secret_manager_secret_version.operator_jwt_private_v1,
+    google_secret_manager_secret_version.operator_jwt_public_v1,
+  ]
+}
+
+# Push subscription from Pub/Sub to async-workers (/pubsub/call-ended)
+resource "google_pubsub_subscription" "call_events_push" {
+  name  = "call-events-worker-sub"
+  topic = google_pubsub_topic.call_events.id
+
+  ack_deadline_seconds = 30
+
+  push_config {
+    push_endpoint = "${google_cloud_run_v2_service.async_workers.uri}/pubsub/call-ended"
+
+    oidc_token {
+      service_account_email = google_service_account.pubsub_invoker.email
+      audience              = google_cloud_run_v2_service.async_workers.uri
+    }
+  }
+}
