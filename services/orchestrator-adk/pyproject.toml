@@ -1,0 +1,17 @@
+[project]
+name = "orchestrator-adk"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "google-adk[a2a,mcp]>=2.15.0",
+    "google-genai>=2.34.0,<3.0.0",
+    "google-auth>=2.35.0",
+    "fastapi>=0.133.0,<1.0.0",
+    "uvicorn[standard]>=0.32.0",
+    "copilot-security",
+    "copilot-contracts",
+]
+
+[tool.uv.sources]
+copilot-security = { workspace = true }
+copilot-contracts = { workspace = true }

@@ -1,0 +1,42 @@
+# services/Dockerfile.base
+FROM ghcr.io/astral-sh/uv:0.5-python3.12-bookworm-slim AS builder
+ARG SERVICE_PATH
+ARG PACKAGE_NAME
+WORKDIR /workspace
+
+ENV UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy
+
+COPY pyproject.toml uv.lock ./
+COPY libs/security/pyproject.toml ./libs/security/pyproject.toml
+COPY libs/contracts/pyproject.toml ./libs/contracts/pyproject.toml
+COPY services/voice-bff/pyproject.toml ./services/voice-bff/pyproject.toml
+COPY services/orchestrator-adk/pyproject.toml ./services/orchestrator-adk/pyproject.toml
+COPY services/specialist-langgraph/pyproject.toml ./services/specialist-langgraph/pyproject.toml
+COPY services/mcp-servers/pyproject.toml ./services/mcp-servers/pyproject.toml
+COPY services/churn-ml-service/pyproject.toml ./services/churn-ml-service/pyproject.toml
+COPY services/async-workers/pyproject.toml ./services/async-workers/pyproject.toml
+COPY evals/pyproject.toml ./evals/pyproject.toml
+COPY libs ./libs
+COPY ${SERVICE_PATH} ./${SERVICE_PATH}
+
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-dev --package ${PACKAGE_NAME}
+
+FROM python:3.12-slim-bookworm AS runtime
+ARG SERVICE_PATH
+ARG APP_CMD="uvicorn app.main:app --host 0.0.0.0 --port 8080"
+WORKDIR /app
+
+RUN groupadd -r appuser && useradd -r -g appuser appuser
+COPY --from=builder /workspace/.venv /app/.venv
+COPY --from=builder /workspace/${SERVICE_PATH} /app
+
+ENV PATH="/app/.venv/bin:$PATH" \
+    PYTHONUNBUFFERED=1 \
+    HOST=0.0.0.0 \
+    PORT=8080
+
+USER appuser
+EXPOSE 8080
+CMD ["sh", "-c", "${APP_CMD}"]

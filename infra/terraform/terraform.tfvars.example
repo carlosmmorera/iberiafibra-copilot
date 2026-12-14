@@ -1,0 +1,4 @@
+project_id  = "your-gcp-project-id"
+environment = "mvp"
+region      = "europe-west1"
+github_repo = "your-github-username/iberiafibra-copilot"

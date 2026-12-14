@@ -1,0 +1,14 @@
+[project]
+name = "copilot-evals"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "mlflow>=3.4.0",
+    "pytest>=8.3.0",
+    "copilot-security",
+    "copilot-contracts",
+]
+
+[tool.uv.sources]
+copilot-security = { workspace = true }
+copilot-contracts = { workspace = true }

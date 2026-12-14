@@ -1,0 +1,49 @@
+name: IberiaFibra Copilot CI/CD
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  quality-and-evals:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v4
+      - run: uv sync --frozen --all-packages
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: |
+          uv run mypy libs evals
+          for svc in voice-bff orchestrator-adk specialist-langgraph mcp-servers churn-ml-service async-workers; do
+            MYPYPATH="libs/security/src:libs/contracts/src:services/${svc}" uv run mypy "services/${svc}/app"
+          done
+      - run: uv run pytest -q evals/test_security_unit.py evals/test_mlflow_suite.py
+
+  deploy-gcp:
+    needs: quality-and-evals
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_DEPLOYER_SA }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - run: gcloud auth configure-docker europe-southwest1-docker.pkg.dev --quiet
+      - run: |
+          for svc in voice-bff orchestrator-adk specialist-langgraph mcp-servers async-workers; do
+            IMAGE="europe-southwest1-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/copilot-services/${svc}:${{ github.sha }}"
+            docker build -f services/Dockerfile.base \
+              --build-arg SERVICE_PATH="services/${svc}" \
+              --build-arg PACKAGE_NAME="${svc}" \
+              -t "${IMAGE}" .
+            docker push "${IMAGE}"
+            gcloud run deploy "${svc}" --image="${IMAGE}" --region=europe-southwest1 --no-allow-unauthenticated
+          done

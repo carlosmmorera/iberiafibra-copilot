@@ -1,0 +1,73 @@
+[project]
+name = "iberiafibra-copilot-workspace"
+version = "0.1.0"
+readme = "README.md"
+authors = [
+    { name = "carlosmmorera"}
+]
+requires-python = ">=3.12"
+dependencies = []
+
+[tool.uv.workspace]
+members = [
+    "libs/security",
+    "libs/contracts",
+    "services/voice-bff",
+    "services/orchestrator-adk",
+    "services/specialist-langgraph",
+    "services/mcp-servers",
+    "services/churn-ml-service",
+    "services/async-workers",
+    "evals",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "httpx>=0.28.0",
+    "ruff>=0.8.0",
+    "mypy>=1.13.0",
+    "types-requests>=2.32.0",
+    "types-protobuf>=5.28.0",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S", "ASYNC"]
+
+[tool.ruff.lint.per-file-ignores]
+"evals/**" = ["S101", "S105", "S106"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unused_ignores = true
+disallow_any_generics = true
+namespace_packages = true
+explicit_package_bases = true
+mypy_path = ["libs/security/src", "libs/contracts/src"]
+
+[[tool.mypy.overrides]]
+module = ["mlflow.*", "lightgbm.*", "google.cloud.*", "google.api_core.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["mlflow.*", "lightgbm.*", "sklearn.*", "google.cloud.*", "google.api_core.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["evals.*"]
+disallow_untyped_decorators = false
+disallow_untyped_calls = false
+
+[[tool.mypy.overrides]]
+module = ["google.oauth2.id_token"]
+follow_imports = "skip"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

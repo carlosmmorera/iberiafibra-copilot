@@ -1,0 +1,24 @@
+{
+  "customers": [
+    {
+      "dni_raw": "12345678Z",
+      "full_name": "Lucía Martín Gómez",
+      "arpu_eur": 68.5,
+      "tenure_months": 28,
+      "ftth_incidents_30d": 3,
+      "returned_bills": 0,
+      "ont_rx_power_dbm": -29.4,
+      "active_plan": "Fibra 1Gbps + 2 Móviles Ilimitados"
+    },
+    {
+      "dni_raw": "87654321X",
+      "full_name": "Javier Ruiz Navarro",
+      "arpu_eur": 49.0,
+      "tenure_months": 9,
+      "ftth_incidents_30d": 0,
+      "returned_bills": 1,
+      "ont_rx_power_dbm": -18.2,
+      "active_plan": "Fibra 600Mbps + Móvil 80GB"
+    }
+  ]
+}

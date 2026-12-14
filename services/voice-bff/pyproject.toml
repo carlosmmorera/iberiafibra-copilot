@@ -1,0 +1,19 @@
+[project]
+name = "voice-bff"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.133.0,<1.0.0",
+    "uvicorn[standard]>=0.32.0",
+    "websockets>=13.1",
+    "google-genai>=2.34.0,<3.0.0",
+    "google-cloud-pubsub>=2.27.0",
+    "mlflow-tracing>=3.4.0",
+    "httpx>=0.28.0",
+    "copilot-security",
+    "copilot-contracts",
+]
+
+[tool.uv.sources]
+copilot-security = { workspace = true }
+copilot-contracts = { workspace = true }
