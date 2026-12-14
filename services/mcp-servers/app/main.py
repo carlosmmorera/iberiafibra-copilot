@@ -15,13 +15,13 @@ end-to-end W3C ``traceparent`` propagation into Grafana Cloud OpenTelemetry span
 
 import functools
 import logging
-import os
 import uuid
 from collections.abc import AsyncIterator, Mapping
 from typing import Annotated, Any, Final, Literal
 
 import httpx
 import jwt
+from app.config import get_settings
 from copilot_security.auth import OperatorIdentity, OperatorTokenManager
 from copilot_security.pii import PIISanitizer
 from copilot_security.telemetry import (
@@ -37,6 +37,8 @@ from opentelemetry.context import Context
 from pydantic import BaseModel, ConfigDict, Field
 
 logger = logging.getLogger("iberiafibra.mcp")
+
+settings = get_settings()
 
 TIER1_MAX_COURTESY_CREDIT_EUR: Final[float] = 15.0
 SALESFORCE_API_VERSION: Final[str] = "v62.0"
@@ -60,7 +62,7 @@ _HTTP_CLIENT: httpx.AsyncClient | None = None
 @functools.lru_cache(maxsize=1)
 def _get_token_manager() -> OperatorTokenManager:
     """Lazily instantiate the RS256 JWT verifier from environment configuration."""
-    raw_public_key = os.getenv("OPERATOR_JWT_PUBLIC_KEY", "").strip()
+    raw_public_key = settings.operator_jwt_public_key.strip()
     if not raw_public_key:
         raise RuntimeError("Missing required environment variable: OPERATOR_JWT_PUBLIC_KEY.")
     return OperatorTokenManager(public_key_pem=raw_public_key.replace("\\n", "\n"))
@@ -70,10 +72,10 @@ def _get_token_manager() -> OperatorTokenManager:
 def _get_sanitizer() -> PIISanitizer:
     """Lazily instantiate the three-tier PII sanitizer."""
     return PIISanitizer(
-        project_id=os.getenv("GOOGLE_CLOUD_PROJECT", "local-mvp"),
-        kms_key_name=os.getenv("KMS_FPE_KEY", ""),
-        wrapped_key_b64=os.getenv("DLP_WRAPPED_KEY_B64", ""),
-        enable_remote_dlp=os.getenv("ENABLE_REMOTE_DLP", "false").lower() == "true",
+        project_id=settings.google_cloud_project,
+        kms_key_name=settings.kms_fpe_key,
+        wrapped_key_b64=settings.dlp_wrapped_key_b64,
+        enable_remote_dlp=settings.enable_remote_dlp,
     )
 
 
@@ -135,11 +137,7 @@ def _authorize_request() -> tuple[OperatorIdentity, Context]:
     return identity, parent_ctx
 
 
-# ---------------------------------------------------------------------------
-# Domain 1: network-mcp (FTTH Optical Diagnostics & Remote Remediation)
-# ---------------------------------------------------------------------------
-
-
+# Domain network-mcp (FTTH Optical Diagnostics & Remote Remediation)
 @mcp.tool()
 async def check_ftth_telemetry(
     target_customer_id: str = Field(..., min_length=4, max_length=64, description="FPE customerID"),
@@ -184,11 +182,7 @@ async def reset_ont_port(
         }
 
 
-# ---------------------------------------------------------------------------
-# Domain 2: knowledge-mcp (Spanish Regulatory SLAs & Technical Scripts)
-# ---------------------------------------------------------------------------
-
-
+# Domain knowledge-mcp (Spanish Regulatory SLAs & Technical Scripts)
 @mcp.tool()
 async def lookup_telco_policy(
     topic: Literal["lsac_sla", "ftth_reset_script", "portability_rights"],
@@ -229,11 +223,7 @@ async def lookup_telco_policy(
         }
 
 
-# ---------------------------------------------------------------------------
-# Domain 3: billing-mcp + Churn/NBO Scoring
-# ---------------------------------------------------------------------------
-
-
+# Domain billing-mcp + Churn/NBO Scoring
 class CreditRequest(BaseModel):
     """Validated courtesy credit request payload."""
 
@@ -331,12 +321,11 @@ async def evaluate_churn_and_nbo(
                 "reason": "Ley 10/2025 prohíbe venta cruzada durante reclamaciones o averías.",
             }
 
-        ml_url = os.getenv("CHURN_ML_URL", "").strip().rstrip("/")
-        if ml_url:
+        if settings.churn_ml_url:
             try:
                 client = _get_http_client()
                 response = await client.post(
-                    f"{ml_url}/predict",
+                    f"{settings.churn_ml_url}/predict",
                     headers=inject_trace_headers(),
                     json={
                         "arpu": arpu_eur,
@@ -366,11 +355,7 @@ async def evaluate_churn_and_nbo(
         return {"status": "OK", "churn_probability": risk, "nbo_offer": offer}
 
 
-# ---------------------------------------------------------------------------
-# Domain 4: crm-bridge-mcp (Salesforce Agentforce Agent API v1 + REST Fallback)
-# ---------------------------------------------------------------------------
-
-
+# Domain crm-bridge-mcp (Salesforce Agentforce Agent API v1 + REST Fallback)
 def _extract_agentforce_reply(payload: Mapping[str, Any]) -> str:
     """Safely extract the assistant reply text from a Salesforce Agent API v1 response."""
     messages = payload.get("messages")
@@ -411,12 +396,12 @@ async def escalate_case_to_salesforce(
         safe_summary = sanitizer.redact_local(summary)
         claim_key = f"IBF-{uuid.uuid4().hex[:8].upper()}"
 
-        sf_my_domain = os.getenv("SF_MY_DOMAIN", "").strip().removeprefix("https://").rstrip("/")
-        sf_agent_id = os.getenv("SF_AGENT_ID", "").strip()
-        sf_client_id = os.getenv("SF_CLIENT_ID", "").strip()
-        sf_client_secret = os.getenv("SF_CLIENT_SECRET", "").strip()
+        sf_my_domain = settings.sf_my_domain.strip().removeprefix("https://").rstrip("/")
+        sf_agent_id = settings.sf_agent_id.strip()
+        sf_client_id = settings.sf_client_id.strip()
+        sf_client_secret = settings.sf_client_secret.strip()
 
-        if not all([sf_my_domain, sf_client_id, sf_client_secret]):
+        if not settings.salesforce_configured:
             span.set_attribute("crm.mode", "LOCAL_SANDBOX_SIMULATION")
             return {
                 "mode": "LOCAL_SANDBOX_SIMULATION",
@@ -517,9 +502,14 @@ async def escalate_case_to_salesforce(
         }
 
 
-if __name__ == "__main__":
+def main() -> None:
+    """CLI entrypoint for the IberiaFibra MCP HTTP server."""
     mcp.run(
         transport="http",
-        host=os.getenv("HOST", "127.0.0.1"),
-        port=int(os.getenv("PORT", "8001")),
+        host=settings.host,
+        port=settings.port,
     )
+
+
+if __name__ == "__main__":
+    main()

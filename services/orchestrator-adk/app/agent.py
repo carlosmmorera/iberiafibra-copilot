@@ -19,13 +19,13 @@ Architecture & Security Highlights:
 """
 
 import asyncio
-import httpx
 import logging
 import os
 import threading
 import time
 from typing import Any, Final
 
+import httpx
 from copilot_security.pii import PIISanitizer
 from google.adk.agents import LlmAgent
 from google.adk.agents.readonly_context import ReadonlyContext

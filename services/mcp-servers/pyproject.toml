@@ -14,3 +14,6 @@ dependencies = [
 [tool.uv.sources]
 copilot-security = { workspace = true }
 copilot-contracts = { workspace = true }
+
+[project.scripts]
+iberiafibra-mcp = "app.main:main"
