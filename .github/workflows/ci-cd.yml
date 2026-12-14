@@ -49,7 +49,7 @@ jobs:
             PROJECT_ID="${GCP_PROJECT}"
           fi
 
-          for svc in voice-bff orchestrator-adk specialist-langgraph mcp-servers async-workers; do
+          for svc in mcp-servers specialist-langgraph orchestrator-adk async-workers voice-bff; do
             IMAGE="${GCP_REGION}-docker.pkg.dev/${PROJECT_ID}/copilot-services/${svc}:${{ github.sha }}"
             docker build -f services/Dockerfile.base \
               --build-arg SERVICE_PATH="services/${svc}" \

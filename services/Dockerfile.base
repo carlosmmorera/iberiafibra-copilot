@@ -24,18 +24,19 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 FROM python:3.12-slim-bookworm AS runtime
 ARG SERVICE_PATH
-ARG APP_CMD="uvicorn app.main:app --host 0.0.0.0 --port 8080"
+ARG APP_CMD="uvicorn app.main:app --host 0.0.0.0 --port \${PORT:-8080}"
 WORKDIR /app
 
 RUN groupadd -r appuser && useradd -r -g appuser appuser
-COPY --from=builder /workspace/.venv /app/.venv
-COPY --from=builder /workspace/${SERVICE_PATH} /app
+COPY --from=builder --chown=appuser:appuser /workspace/.venv /app/.venv
+COPY --from=builder --chown=appuser:appuser /workspace/${SERVICE_PATH} /app
 
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     HOST=0.0.0.0 \
-    PORT=8080
+    PORT=8080 \
+    APP_CMD="${APP_CMD}"
 
 USER appuser
 EXPOSE 8080
-CMD ["sh", "-c", "${APP_CMD}"]
+CMD ["sh", "-c", "exec ${APP_CMD}"]

@@ -41,3 +41,36 @@ variable "github_repo" {
     error_message = "The github_repo must follow the 'owner/repository' format."
   }
 }
+
+variable "gemini_api_key" {
+  description = "Google AI Studio API key for Gemini Live API and ADK orchestrator (MVP synthetic data)."
+  type        = string
+  sensitive   = true
+  default     = ""
+}
+
+variable "sf_my_domain" {
+  description = "Salesforce My Domain host (e.g., your-org-dev-ed.develop.my.salesforce.com)."
+  type        = string
+  default     = ""
+}
+
+variable "sf_agent_id" {
+  description = "Salesforce Agentforce ExternalCopilot Agent ID (0Xx...)."
+  type        = string
+  default     = ""
+}
+
+variable "sf_client_id" {
+  description = "Salesforce External Client App Consumer Key."
+  type        = string
+  sensitive   = true
+  default     = ""
+}
+
+variable "sf_client_secret" {
+  description = "Salesforce External Client App Consumer Secret."
+  type        = string
+  sensitive   = true
+  default     = ""
+}

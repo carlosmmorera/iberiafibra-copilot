@@ -130,3 +130,55 @@ resource "google_model_armor_template" "iberiafibra_guardrail" {
 
   depends_on = [google_project_service.enabled_apis]
 }
+
+# Secret Manager Storage 
+resource "google_secret_manager_secret" "gemini_api_key" {
+  secret_id = "gemini-api-key"
+  labels    = local.common_labels
+
+  replication {
+    auto {}
+  }
+
+  depends_on = [google_project_service.enabled_apis]
+}
+
+resource "google_secret_manager_secret_version" "gemini_api_key_v1" {
+  count       = var.gemini_api_key != "" ? 1 : 0
+  secret      = google_secret_manager_secret.gemini_api_key.id
+  secret_data = var.gemini_api_key
+}
+
+resource "google_secret_manager_secret" "sf_client_id" {
+  secret_id = "sf-client-id"
+  labels    = local.common_labels
+
+  replication {
+    auto {}
+  }
+
+  depends_on = [google_project_service.enabled_apis]
+}
+
+resource "google_secret_manager_secret_version" "sf_client_id_v1" {
+  count       = var.sf_client_id != "" ? 1 : 0
+  secret      = google_secret_manager_secret.sf_client_id.id
+  secret_data = var.sf_client_id
+}
+
+resource "google_secret_manager_secret" "sf_client_secret" {
+  secret_id = "sf-client-secret"
+  labels    = local.common_labels
+
+  replication {
+    auto {}
+  }
+
+  depends_on = [google_project_service.enabled_apis]
+}
+
+resource "google_secret_manager_secret_version" "sf_client_secret_v1" {
+  count       = var.sf_client_secret != "" ? 1 : 0
+  secret      = google_secret_manager_secret.sf_client_secret.id
+  secret_data = var.sf_client_secret
+}
