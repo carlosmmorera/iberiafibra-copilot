@@ -91,6 +91,40 @@ resource "google_cloud_run_v2_service" "mcp_servers" {
           }
         }
       }
+      env {
+        name  = "SF_MY_DOMAIN"
+        value = var.sf_my_domain
+      }
+      env {
+        name  = "SF_AGENT_ID"
+        value = var.sf_agent_id
+      }
+
+      dynamic "env" {
+        for_each = var.sf_client_id != "" ? [1] : []
+        content {
+          name = "SF_CLIENT_ID"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.sf_client_id.secret_id
+              version = "latest"
+            }
+          }
+        }
+      }
+
+      dynamic "env" {
+        for_each = var.sf_client_secret != "" ? [1] : []
+        content {
+          name = "SF_CLIENT_SECRET"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.sf_client_secret.secret_id
+              version = "latest"
+            }
+          }
+        }
+      }
     }
   }
 
@@ -188,6 +222,15 @@ resource "google_cloud_run_v2_service" "orchestrator_adk" {
         name  = "LANGGRAPH_A2A_URL"
         value = google_cloud_run_v2_service.specialist_langgraph.uri
       }
+      env {
+        name = "GEMINI_API_KEY"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.gemini_api_key.secret_id
+            version = "latest"
+          }
+        }
+      }
     }
   }
 
@@ -199,7 +242,10 @@ resource "google_cloud_run_v2_service" "orchestrator_adk" {
     ]
   }
 
-  depends_on = [google_project_service.enabled_apis]
+  depends_on = [
+    google_project_service.enabled_apis,
+    google_secret_manager_secret_version.gemini_api_key_v1,
+  ]
 }
 
 # Async Workers (Zero-ACW Pub/Sub + FCR verifying +24h Cloud Tasks)
@@ -365,6 +411,15 @@ resource "google_cloud_run_v2_service" "voice_bff" {
           }
         }
       }
+      env {
+        name = "GEMINI_API_KEY"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.gemini_api_key.secret_id
+            version = "latest"
+          }
+        }
+      }
     }
   }
 
@@ -381,6 +436,7 @@ resource "google_cloud_run_v2_service" "voice_bff" {
     google_secret_manager_secret_version.dlp_wrapped_key_v1,
     google_secret_manager_secret_version.operator_jwt_private_v1,
     google_secret_manager_secret_version.operator_jwt_public_v1,
+    google_secret_manager_secret_version.gemini_api_key_v1,
   ]
 }
 
