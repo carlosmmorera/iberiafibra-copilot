@@ -38,11 +38,9 @@ _PUBLIC_PEM_HEADERS: tuple[str, ...] = (
     "-----BEGIN RSA PUBLIC KEY-----",
 )
 
+
 def _validate_pem_block(
-        value: Any, 
-        *, 
-        allowed_headers: str | tuple[str, ...], 
-        var_name: str
+    value: Any, *, allowed_headers: str | tuple[str, ...], var_name: str
 ) -> str:
     """Normalize escaped newlines and verify that a PEM key is not a placeholder."""
     if not isinstance(value, str):

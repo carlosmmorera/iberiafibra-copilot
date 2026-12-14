@@ -68,7 +68,7 @@ class Settings(BaseSettings):
             raise ValueError("OPERATOR_JWT_PUBLIC_KEY cannot be empty.")
         if "..." in cleaned or not cleaned.startswith("-----BEGIN PUBLIC KEY-----"):
             raise ValueError(
-                "OPERATOR_JWT_PUBLIC_KEY contains a placeholder ('...') or lacks a valid PEM header."
+                "OPERATOR_JWT_PUBLIC_KEY contains a placeholder ('...') or lacks a valid PEM header"
             )
         return cleaned
 
