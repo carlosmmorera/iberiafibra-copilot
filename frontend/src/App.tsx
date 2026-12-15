@@ -1,4 +1,3 @@
-// frontend/src/App.tsx
 import React, { useEffect, useRef, useState } from "react";
 
 type Mode = "SHADOW_COPILOT" | "TACTICAL_DELEGATION";
