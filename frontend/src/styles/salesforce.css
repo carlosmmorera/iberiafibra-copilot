@@ -379,3 +379,41 @@ body {
   color: var(--slds-muted);
   z-index: 50;
 }
+
+/* Spinner for written messages */
+@keyframes slds-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.slds-spinner {
+  display: inline-block;
+  width: 0.9rem;
+  height: 0.9rem;
+  border: 2px solid rgba(1, 118, 211, 0.25);
+  border-top-color: #0176d3;
+  border-radius: 50%;
+  animation: slds-spin 0.75s linear infinite;
+  vertical-align: middle;
+  flex-shrink: 0;
+}
+
+.slds-spinner--inverse {
+  border-color: rgba(255, 255, 255, 0.35);
+  border-top-color: #ffffff;
+}
+
+.slds-loading-banner {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.6rem 0.75rem;
+  margin-bottom: 0.75rem;
+  border-radius: 0.25rem;
+  background-color: #eef4ff;
+  border: 1px solid #bfdbfe;
+  color: #1e3a8a;
+  font-size: 0.82rem;
+  font-weight: 500;
+}

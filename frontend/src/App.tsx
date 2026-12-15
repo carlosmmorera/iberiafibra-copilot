@@ -106,9 +106,15 @@ export const App: React.FC = () => {
   const [callSeconds, setCallSeconds] = useState<number>(0);
   const [reconnectNonce, setReconnectNonce] = useState<number>(0);
   const [pipelineStage, setPipelineStage] = useState<"IDLE" | "PROCESSING" | "ACTIVE" | "WARN" | "BLOCKED">("IDLE");
+  const [isSubmittingTurn, setIsSubmittingTurn] = useState<boolean>(false);
+  const [pendingTurnText, setPendingTurnText] = useState<string>("");
 
   const wsRef = useRef<WebSocket | null>(null);
   const playbackCtxRef = useRef<AudioContext | null>(null);
+  const nextPlayTimeRef = useRef<number>(0);
+  const activeSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
+  const micStreamRef = useRef<MediaStream | null>(null);
+  const micCtxRef = useRef<AudioContext | null>(null);
 
   const subscriber = useMemo(
     () => SYNTHETIC_SUBSCRIBERS.find((item) => item.dni === selectedDni) ?? SYNTHETIC_SUBSCRIBERS[0],
@@ -124,9 +130,26 @@ export const App: React.FC = () => {
     return () => window.clearInterval(timer);
   }, [selectedDni, role, reconnectNonce]);
 
+  const flushAudioPlayback = useCallback(() => {
+    activeSourcesRef.current.forEach((src) => {
+      try {
+        src.stop();
+        src.disconnect();
+      } catch {
+        // Ignorar fuentes ya finalizadas
+      }
+    });
+    activeSourcesRef.current.clear();
+    nextPlayTimeRef.current = 0;
+  }, []);
+
   const playPcm24k = useCallback((b64: string) => {
     const ctx = playbackCtxRef.current ?? new AudioContext({ sampleRate: 24000 });
     playbackCtxRef.current = ctx;
+    if (ctx.state === "suspended") {
+      void ctx.resume();
+    }
+
     const bin = atob(b64);
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i += 1) {
@@ -138,10 +161,18 @@ export const App: React.FC = () => {
     for (let i = 0; i < pcm16.length; i += 1) {
       channel[i] = pcm16[i] / 32768;
     }
+
     const src = ctx.createBufferSource();
     src.buffer = buffer;
     src.connect(ctx.destination);
-    src.start();
+
+    const startAt = Math.max(ctx.currentTime + 0.01, nextPlayTimeRef.current);
+    nextPlayTimeRef.current = startAt + buffer.duration;
+    activeSourcesRef.current.add(src);
+    src.onended = () => {
+      activeSourcesRef.current.delete(src);
+    };
+    src.start(startAt);
   }, []);
 
   useEffect(() => {
@@ -166,6 +197,12 @@ export const App: React.FC = () => {
     ws.onerror = () => {
       setVoiceState("DEGRADED");
       setVoiceDetail("Error de transporte WebSocket hacia Voice BFF");
+      setIsSubmittingTurn(false);
+    };
+
+    ws.onclose = () => {
+      setIsSubmittingTurn(false);
+      flushAudioPlayback();
     };
 
     ws.onmessage = async (evt: MessageEvent<string>) => {
@@ -187,11 +224,14 @@ export const App: React.FC = () => {
         if (status === "DEGRADED") {
           setVoiceState("DEGRADED");
           setVoiceDetail(`Modo texto degradado: ${String(msg.detail ?? "Live API unavailable")}`);
+          setIsSubmittingTurn(false);
+          flushAudioPlayback();
         } else {
           setVoiceState("CONNECTED");
           setVoiceDetail(`Voz activa (${String(msg.model ?? "gemini-3.8-live")})`);
         }
       } else if (msgType === "tactical_card") {
+        setIsSubmittingTurn(false);
         const title = String(msg.title ?? "Tactical Card");
         const body = String(msg.body ?? "");
         const severity = (msg.severity as "INFO" | "WARNING" | "CRITICAL") ?? "INFO";
@@ -199,6 +239,7 @@ export const App: React.FC = () => {
         if (title.includes("Voice Stream Degraded")) {
           setVoiceState("DEGRADED");
           setVoiceDetail(body);
+          flushAudioPlayback();
         }
 
         const isFallback = body.toLowerCase().includes("fallback");
@@ -222,6 +263,7 @@ export const App: React.FC = () => {
           ...prev,
         ]);
       } else if (msgType === "guardrail_blocked") {
+        setIsSubmittingTurn(false);
         setPipelineStage("BLOCKED");
         setCards((prev) => [
           {
@@ -235,21 +277,25 @@ export const App: React.FC = () => {
           ...prev,
         ]);
       } else if (msgType === "audio_flush") {
-        if (playbackCtxRef.current) {
-          await playbackCtxRef.current.close();
-          playbackCtxRef.current = null;
-        }
+        flushAudioPlayback();
         setLegalBanner("Turno vocal recuperado por el operador humano (<150 ms barge-in).");
+      } else if (msgType === "ai_caption") {
+        setIsSubmittingTurn(false);
       } else if (msgType === "audio_out" && typeof msg.pcm24k_b64 === "string") {
+        setIsSubmittingTurn(false);
         playPcm24k(msg.pcm24k_b64);
       }
     };
 
     return () => {
       ws.close();
+      flushAudioPlayback();
       playbackCtxRef.current?.close();
+      playbackCtxRef.current = null;
+      micStreamRef.current?.getTracks().forEach((track) => track.stop());
+      micCtxRef.current?.close();
     };
-  }, [selectedDni, role, reconnectNonce, playPcm24k]);
+  }, [selectedDni, role, reconnectNonce, playPcm24k, flushAudioPlayback]);
 
   const handleReconnect = () => {
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -261,11 +307,26 @@ export const App: React.FC = () => {
   };
 
   const startMic16k = async () => {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    if (micActive) return;
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        channelCount: 1,
+      },
+    });
     const ctx = new AudioContext({ sampleRate: 16000 });
+    micStreamRef.current = stream;
+    micCtxRef.current = ctx;
+
     const source = ctx.createMediaStreamSource(stream);
-    const processor = ctx.createScriptProcessor(512, 1, 1);
+    const processor = ctx.createScriptProcessor(1024, 1, 1);
     processor.onaudioprocess = (e) => {
+      // Evitar realimentación acústica mientras los altavoces reproducen audio de la IA
+      if (activeSourcesRef.current.size > 0) {
+        return;
+      }
       const float32 = e.inputBuffer.getChannelData(0);
       const pcm16 = new Int16Array(float32.length);
       for (let i = 0; i < float32.length; i += 1) {
@@ -285,9 +346,13 @@ export const App: React.FC = () => {
 
   const sendUtteranceText = (textToSend: string) => {
     const trimmed = textToSend.trim();
-    if (!trimmed) return;
+    if (!trimmed || isSubmittingTurn) return;
+    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+
+    setIsSubmittingTurn(true);
+    setPendingTurnText(trimmed);
     setPipelineStage("PROCESSING");
-    wsRef.current?.send(
+    wsRef.current.send(
       JSON.stringify({
         type: "transcript_turn",
         speaker: "customer",
@@ -526,6 +591,7 @@ export const App: React.FC = () => {
                 <input
                   value={utterance}
                   onChange={(e) => setUtterance(e.target.value)}
+                  disabled={isSubmittingTurn}
                   placeholder="Escribe o simula un turno del cliente (pulsa Enter)..."
                   style={{
                     flex: 1,
@@ -533,10 +599,17 @@ export const App: React.FC = () => {
                     borderRadius: "0.25rem",
                     border: "1px solid #cbd5e1",
                     fontSize: "0.84rem",
+                    opacity: isSubmittingTurn ? 0.7 : 1,
                   }}
                 />
-                <button type="submit" className="slds-btn slds-btn--brand">
-                  Enviar Turno
+                <button
+                  type="submit"
+                  className="slds-btn slds-btn--brand"
+                  disabled={isSubmittingTurn || !utterance.trim()}
+                  style={{ display: "inline-flex", alignItems: "center", gap: "0.45rem" }}
+                >
+                  {isSubmittingTurn && <span className="slds-spinner slds-spinner--inverse" aria-hidden="true" />}
+                  {isSubmittingTurn ? "Procesando..." : "Enviar Turno"}
                 </button>
               </form>
 
@@ -547,6 +620,7 @@ export const App: React.FC = () => {
                     key={preset.label}
                     type="button"
                     className="slds-btn"
+                    disabled={isSubmittingTurn}
                     style={{ fontSize: "0.73rem", padding: "0.3rem 0.55rem" }}
                     onClick={() => sendUtteranceText(preset.text)}
                     title={`${preset.tag}: ${preset.text}`}
@@ -561,8 +635,9 @@ export const App: React.FC = () => {
           {/* Tactical Decision Cards Feed */}
           <section className="slds-card">
             <div className="slds-card-header">
-              <h2 className="slds-card-title">
-                Tarjetas Tácticas en Tiempo Real ({cards.length})
+              <h2 className="slds-card-title" style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
+                <span>Tarjetas Tácticas en Tiempo Real ({cards.length})</span>
+                {isSubmittingTurn && <span className="slds-spinner" aria-label="Cargando respuesta" />}
               </h2>
               {cards.length > 0 && (
                 <button
@@ -576,7 +651,15 @@ export const App: React.FC = () => {
               )}
             </div>
             <div className="slds-card-body">
-              {cards.length === 0 ? (
+              {isSubmittingTurn && (
+                <div className="slds-loading-banner" role="status" aria-live="polite">
+                  <span className="slds-spinner" aria-hidden="true" />
+                  <span>
+                    Analizando turno en ADK + A2A + MCP: <em>&laquo;{pendingTurnText}&raquo;</em>...
+                  </span>
+                </div>
+              )}
+              {cards.length === 0 && !isSubmittingTurn ? (
                 <p style={{ margin: 0, color: "#64748b", fontSize: "0.82rem" }}>
                   Esperando intervención del abonado o ejecución de un escenario de prueba...
                 </p>
