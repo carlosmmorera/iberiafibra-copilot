@@ -88,6 +88,52 @@ function resolveVoiceBffWsUrl(): string {
   return "ws://localhost:8080";
 }
 
+function renderInlineBold(text: string): React.ReactNode[] {
+  const tokens = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  return tokens.map((token, idx) => {
+    if (token.startsWith("**") && token.endsWith("**") && token.length > 4) {
+      return <strong key={idx}>{token.slice(2, -2)}</strong>;
+    }
+    if (token.startsWith("`") && token.endsWith("`") && token.length > 2) {
+      return <code key={idx}>{token.slice(1, -1)}</code>;
+    }
+    return <React.Fragment key={idx}>{token}</React.Fragment>;
+  });
+}
+
+function renderFormattedCardBody(body: string): React.ReactNode {
+  const normalized = body.replace(/\s+•\s+/g, "\n• ");
+  const lines = normalized
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  const isBullet = (line: string): boolean => /^(?:[-*•]|\d+\.)\s+/.test(line);
+  const stripBullet = (line: string): string => line.replace(/^(?:[-*•]|\d+\.)\s+/, "");
+
+  if (lines.some(isBullet)) {
+    return (
+      <ul style={{ margin: "0.2rem 0 0", paddingLeft: "1.15rem", fontSize: "0.83rem", lineHeight: 1.5 }}>
+        {lines.map((line, idx) => (
+          <li key={idx} style={{ marginBottom: "0.22rem" }}>
+            {renderInlineBold(isBullet(line) ? stripBullet(line) : line)}
+          </li>
+        ))}
+      </ul>
+    );
+  }
+
+  return (
+    <div style={{ fontSize: "0.83rem", lineHeight: 1.45 }}>
+      {lines.map((line, idx) => (
+        <p key={idx} style={{ margin: idx === 0 ? 0 : "0.35rem 0 0" }}>
+          {renderInlineBold(line)}
+        </p>
+      ))}
+    </div>
+  );
+}
+
 export const App: React.FC = () => {
   const [selectedDni, setSelectedDni] = useState<string>(SYNTHETIC_SUBSCRIBERS[0].dni);
   const [role, setRole] = useState<OperatorRole>("tier1_operator");
@@ -682,7 +728,7 @@ export const App: React.FC = () => {
                         {card.sourceLayer} · {card.timestamp}
                       </span>
                     </div>
-                    <p style={{ margin: 0, fontSize: "0.83rem", lineHeight: 1.45 }}>{card.body}</p>
+                    {renderFormattedCardBody(card.body)}
                     {card.claimKey && (
                       <div style={{ marginTop: "0.35rem", fontSize: "0.75rem", fontWeight: 700 }}>
                         Clave Reclamación Ley 10/2025: <code>{card.claimKey}</code>

@@ -9,3 +9,6 @@ sf_my_domain        = "salesforce.com"
 sf_agent_id         = "agentforceid"
 sf_client_id        = "clientsalesid"
 sf_client_secret    = "salesforcesecret"
+demo_warm_instances = 1
+grafana_otlp_endpoint = "https://otlp-gateway-prod-eu-west-2.grafana.net/otlp"
+grafana_otlp_auth     = "Basic TU_TOKEN_BASE64"

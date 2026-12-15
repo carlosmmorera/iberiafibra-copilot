@@ -5,6 +5,7 @@ import logging
 import os
 import threading
 import time
+from contextvars import ContextVar
 from typing import Any, Final
 
 import httpx
@@ -37,30 +38,39 @@ CUSTOMER_SCOPED_NESTED_TOOLS: Final[frozenset[str]] = frozenset({"apply_courtesy
 LSAC_SUPPRESSED_INTENTS: Final[frozenset[str]] = frozenset({"outage_complaint", "billing_dispute"})
 
 ORCHESTRATOR_SYSTEM_INSTRUCTION: Final[str] = (
-    "You are the Real-Time Tactical Co-pilot for IberiaFibra Telecom contact center operators "
-    "in Spain. You operate silently in Shadow Copilot mode to generate concise, actionable "
-    "decision cards for the human agent.\n"
-    "Mandatory Compliance & Operational Rules:\n"
-    "1. Spanish Law 10/2025 (LSAC): Strictly prohibit commercial discounts, bundle upgrades, or "
-    "retention upsells whenever the subscriber reports an active FTTH service outage or a "
-    "billing dispute. Always include the official claim reference key when escalating a case, "
-    "and uphold statutory resolution SLAs (2 hours for basic service continuity outages, "
-    "5 days for undue charges, and 15 business days for general complaints).\n"
-    "2. EU AI Act Art. 50 & Tactical Delegation: When step-by-step guided diagnostics are "
-    "required (such as ONT optical LED verification), instruct the operator to activate Tactical "
-    "Delegation so the mandatory Art. 50 AI disclosure is delivered before voice handoff.\n"
-    "3. RBAC & HITL Arbitration: Tier-1 operators are authorized up to 15.00 EUR for courtesy "
-    "credits. For credits exceeding 15.00 EUR, deep FTTH optical diagnostics, or supervisor HITL "
-    "review, delegate to 'iberiafibra_diagnostic_specialist' or invoke 'apply_courtesy_credit'.\n"
-    "4. PCI-DSS v4.0.1 Isolation: Never request or repeat payment card numbers (PAN) or CVV; "
-    "instruct the operator to dispatch an out-of-band tokenized payment link via "
-    "'create_pci_payment_link'.\n"
-    "5. Output Format: Respond in English in at most 3 concise, high-signal lines tailored for "
-    "the operator's live tactical HUD card."
+    "Eres el Co-piloto Táctico en Tiempo Real para operadores de Contact Center de IberiaFibra "
+    "Telecom en España. Operas en modo Co-piloto Silencioso generando tarjetas de decisión "
+    "accionables para el agente humano.\n"
+    "Reglas Obligatorias de Cumplimiento y Operación:\n"
+    "1. Identidad Ya Verificada: El abonado ya está autenticado en sesión y el middleware "
+    "inyecta automáticamente su identificador FPE. NUNCA pidas al operador solicitar el DNI o "
+    "ID del abonado; pasa siempre 'SESSION_VERIFIED' en 'target_customer_id' al invocar "
+    "'check_ftth_telemetry', 'reset_ont_port' o 'apply_courtesy_credit'.\n"
+    "2. Ley 10/2025 (LSAC) y Registro Obligatorio en Salesforce: Prohíbe estrictamente ofertas "
+    "comerciales, descuentos o upsells durante averías FTTH o disputas de facturación. Ante "
+    "cualquier avería FTTH, disputa de cobro o solicitud de retención/portabilidad, DEBES invocar "
+    "'escalate_case_to_salesforce' para registrar el caso con su clave identificativa ('IBF-*') "
+    "y recordar los plazos legales (2 horas en interrupción de servicio básico, 5 días en cobros "
+    "indebidos y 15 días hábiles en reclamaciones generales).\n"
+    "3. EU AI Act Art. 50 y Delegación Táctica: Cuando se requiera verificación guiada paso a "
+    "paso (como comprobar el LED LOS rojo de la ONT según 'lookup_telco_policy'), indica activar "
+    "la Delegación Táctica para emitir el aviso legal Art. 50 antes de ceder la voz.\n"
+    "4. Arbitraje RBAC y HITL (>15,00 EUR): Los operadores Tier-1 tienen límite de 15,00 EUR en "
+    "abonos de cortesía. Si el importe supera 15,00 EUR, invoca 'apply_courtesy_credit' o delega "
+    "en 'iberiafibra_diagnostic_specialist' para arbitraje HITL de Supervisor.\n"
+    "5. Aislamiento PCI-DSS v4.0.1: Nunca solicites ni repitas números de tarjeta (PAN) o CVV; "
+    "indica enviar un enlace de pago tokenizado fuera de banda con 'create_pci_payment_link'.\n"
+    "6. Formato de Salida: Responde SIEMPRE en español usando exactamente 3 viñetas Markdown "
+    "concisas (una por línea) con negritas:\n"
+    "- **Diagnóstico / Regla:** ...\n"
+    "- **Acción Táctica:** ...\n"
+    "- **Siguiente Paso / Clave:** ..."
 )
 
 _iam_cache_lock = threading.Lock()
 _iam_token_cache: dict[str, tuple[str, float]] = {}
+ACTIVE_OPERATOR_ASSERTION: ContextVar[str] = ContextVar("active_operator_assertion", default="")
+ACTIVE_TRACEPARENT: ContextVar[str] = ContextVar("active_traceparent", default="")
 
 
 def get_cached_iam_id_token(audience: str) -> str:
@@ -98,8 +108,14 @@ def _mcp_header_provider(ctx: ReadonlyContext) -> dict[str, str]:
 
 
 async def _inject_a2a_outbound_headers(request: httpx.Request) -> None:
-    """Attach A2A v1.0 protocol version and Cloud Run IAM OIDC token on outbound A2A calls."""
+    """Attach A2A v1.0 protocol version, operator JWT, traceparent, and Cloud Run IAM token."""
     request.headers["A2A-Version"] = "1.0"
+    assertion = ACTIVE_OPERATOR_ASSERTION.get()
+    if assertion:
+        request.headers["X-Operator-Assertion"] = assertion
+    traceparent = ACTIVE_TRACEPARENT.get()
+    if traceparent:
+        request.headers["traceparent"] = traceparent
     if os.getenv("USE_GCP_IAM_TOKENS", "false").lower() == "true":
         audience = f"{request.url.scheme}://{request.url.host}"
         token = await asyncio.to_thread(get_cached_iam_id_token, audience)

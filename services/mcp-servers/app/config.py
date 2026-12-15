@@ -80,7 +80,10 @@ class Settings(BaseSettings):
     @field_validator("sf_my_domain", mode="after")
     @classmethod
     def _normalize_sf_domain(cls, value: str) -> str:
-        return value.removeprefix("https://").removeprefix("http://").rstrip("/")
+        cleaned = value.removeprefix("https://").removeprefix("http://").split("/")[0].rstrip("/")
+        if cleaned.endswith(".lightning.force.com"):
+            cleaned = cleaned.replace(".lightning.force.com", ".my.salesforce.com")
+        return cleaned
 
     @property
     def salesforce_configured(self) -> bool:

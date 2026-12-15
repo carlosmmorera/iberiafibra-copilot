@@ -16,12 +16,14 @@ Note:
 import datetime as dt
 import json
 import logging
+import os
 import re
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any, Final, Literal, TypedDict
 
+from copilot_security.auth import OperatorTokenManager, TokenVerificationError
 from copilot_security.pii import PIISanitizer
 from copilot_security.telemetry import (
     extract_trace_context,
@@ -383,13 +385,34 @@ async def send_message(
         safe_text,
         prior_amount=float(prior_values.get("proposed_credit_eur", 0.0)),
     )
-    operator_role = str(
-        structured_data.get("operator_role")
-        or prior_values.get("operator_role")
-        or "tier1_operator"
+    verified_identity = None
+    assertion_header = request.headers.get("x-operator-assertion", "").strip()
+    pub_pem = os.getenv("OPERATOR_JWT_PUBLIC_KEY", "").strip()
+    if assertion_header and pub_pem:
+        try:
+            verified_identity = OperatorTokenManager(public_key_pem=pub_pem).verify_assertion(
+                assertion_header
+            )
+        except TokenVerificationError as exc:
+            logger.warning("Invalid X-Operator-Assertion on A2A endpoint: %s", exc)
+
+    operator_role = (
+        verified_identity.role
+        if verified_identity is not None
+        else str(
+            structured_data.get("operator_role")
+            or prior_values.get("operator_role")
+            or "tier1_operator"
+        )
     )
-    customer_id = str(
-        structured_data.get("customer_id") or prior_values.get("customer_id") or "SESSION_VERIFIED"
+    customer_id = (
+        verified_identity.verified_customer_id
+        if verified_identity is not None
+        else str(
+            structured_data.get("customer_id")
+            or prior_values.get("customer_id")
+            or "SESSION_VERIFIED"
+        )
     )
 
     with tracer.start_as_current_span("a2a.v1.SendMessage", context=parent_ctx) as span:

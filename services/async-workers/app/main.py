@@ -327,6 +327,72 @@ def _extract_mcp_tool_json(raw_body: str) -> dict[str, Any]:
     return {}
 
 
+async def _create_salesforce_case_zero_acw(
+    event: CallEndedPayload,
+    claim_key: str,
+    summary: dict[str, Any],
+) -> dict[str, Any]:
+    """Ensure a Salesforce Case exists upon Zero-ACW call closure via crm-bridge-mcp."""
+    mcp_url = os.getenv("MCP_BILLING_CRM_URL", "").strip().rstrip("/")
+    token_mgr = _get_service_token_manager()
+    if not mcp_url or token_mgr is None:
+        return {"mode": "SKIPPED_NO_MCP_CONFIG"}
+
+    category_map: dict[str, str] = {
+        "outage_complaint": "FTTH_OUTAGE",
+        "billing_dispute": "BILLING_DISPUTE",
+        "portability_retention": "RETENTION_ESCALATION",
+    }
+    category = category_map.get(event.call_intent, "FTTH_OUTAGE")
+    excerpt = " | ".join(summary.get("transcript_excerpt", [])) or "Cierre automático Zero-ACW"
+
+    identity = OperatorIdentity(
+        operator_id=event.operator_id or "SYSTEM-ZERO-ACW",
+        role="service_system",
+        verified_customer_id=event.customer_id,
+        session_id=event.session_id,
+    )
+    assertion_jwt = token_mgr.mint_assertion(identity, ttl_seconds=120)
+
+    headers: dict[str, str] = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+        "X-Operator-Assertion": assertion_jwt,
+    }
+    propagate.inject(headers)
+
+    if os.getenv("USE_GCP_IAM_TOKENS", "false").lower() == "true":
+        iam_token = await asyncio.to_thread(fetch_id_token, GoogleAuthRequest(), mcp_url)
+        headers["Authorization"] = f"Bearer {iam_token}"
+
+    rpc_payload = {
+        "jsonrpc": "2.0",
+        "id": str(uuid.uuid4()),
+        "method": "tools/call",
+        "params": {
+            "name": "escalate_case_to_salesforce",
+            "arguments": {
+                "subject": f"Incidencia Telco {category} ({claim_key})",
+                "summary": excerpt[:1800],
+                "category": category,
+            },
+        },
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(f"{mcp_url}/mcp", headers=headers, json=rpc_payload)
+            resp.raise_for_status()
+            return _extract_mcp_tool_json(resp.text)
+    except Exception as exc:
+        logger.warning(
+            "Zero-ACW Salesforce escalation failed for session '%s' (%s).",
+            event.session_id,
+            type(exc).__name__,
+        )
+        return {"mode": "ERROR", "detail": type(exc).__name__}
+
+
 @app.get("/healthz")
 async def healthz() -> dict[str, Any]:
     """Cloud Run readiness and liveness probe."""
@@ -355,6 +421,15 @@ async def handle_call_ended(envelope: PubSubPushEnvelope, request: Request) -> d
         active_traceparent = trace_carrier.get("traceparent", "")
 
         summary = _build_zero_acw_summary(call_event, claim_key)
+        crm_result: dict[str, Any] = {"mode": "ALREADY_ESCALATED_IN_CALL"}
+        if not call_event.claim_key and summary.get("turn_count", 0) > 0:
+            crm_result = await _create_salesforce_case_zero_acw(call_event, claim_key, summary)
+        logger.info(
+            "Zero-ACW CRM sync for session '%s': mode=%s",
+            call_event.session_id,
+            crm_result.get("mode", "UNKNOWN"),
+        )
+
         task_payload = VerifyFcrTaskPayload(
             session_id=call_event.session_id,
             customer_id=call_event.customer_id,

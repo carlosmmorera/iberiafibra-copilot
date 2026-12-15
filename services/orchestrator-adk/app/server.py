@@ -35,9 +35,12 @@ from opentelemetry import propagate, trace
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.agent import (
+    ACTIVE_OPERATOR_ASSERTION,
+    ACTIVE_TRACEPARENT,
     DEFAULT_ADK_MODEL,
     DEFAULT_LANGGRAPH_A2A_URL,
     DEFAULT_MCP_URL,
+    billing_crm_toolset,
     get_cached_iam_id_token,
     root_agent,
 )
@@ -125,7 +128,7 @@ async def _probe_downstream_dependencies() -> dict[str, str]:
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """Verify downstream MCP and A2A endpoints on startup to prevent silent tool loss."""
+    """Verify and pre-warm downstream MCP and A2A endpoints on startup."""
     deps = await _probe_downstream_dependencies()
     for name, status in deps.items():
         if status != "reachable":
@@ -137,6 +140,11 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
             )
         else:
             logger.info("Verified downstream dependency '%s' is reachable.", name)
+    try:
+        tools = await asyncio.wait_for(billing_crm_toolset.get_tools(), timeout=20.0)
+        logger.info("Pre-warmed %d FastMCP tools at startup.", len(tools))
+    except Exception as exc:
+        logger.warning("FastMCP toolset warmup skipped (%s).", type(exc).__name__)
     yield
 
 
@@ -248,8 +256,11 @@ async def assist_operator(req: AssistRequest, request: Request) -> AssistRespons
         )
 
         final_text = ""
+        latest_agent_text = ""
         status: Literal["OK", "FALLBACK"] = "OK"
         content = types.Content(role="user", parts=[types.Part.from_text(text=safe_utterance)])
+        assertion_tok = ACTIVE_OPERATOR_ASSERTION.set(req.operator_assertion_jwt)
+        trace_tok = ACTIVE_TRACEPARENT.set(active_traceparent)
 
         try:
             async for event in runner.run_async(
@@ -257,8 +268,12 @@ async def assist_operator(req: AssistRequest, request: Request) -> AssistRespons
                 session_id=req.session_id,
                 new_message=content,
             ):
-                if event.is_final_response() and event.content and event.content.parts:
-                    final_text = "".join(part.text or "" for part in event.content.parts).strip()
+                if event.content and event.content.parts and getattr(event, "author", "") != "user":
+                    chunk = "".join(part.text or "" for part in event.content.parts).strip()
+                    if chunk:
+                        latest_agent_text = chunk
+                        if event.is_final_response():
+                            final_text = chunk
         except Exception as exc:
             status = "FALLBACK"
             err_code = getattr(exc, "code", None)
@@ -274,10 +289,15 @@ async def assist_operator(req: AssistRequest, request: Request) -> AssistRespons
             )
             detail_tag = f"{type(exc).__name__} {err_code or ''}".strip()
             final_text = (
-                f"Local fallback active ({detail_tag}: {err_msg}): verify subscriber status "
-                "via MCP tools and adhere to Spanish Law 10/2025 SLAs before offering any "
-                "retention incentive."
+                f"Modo respaldo activo ({detail_tag}: {err_msg}): verifica el estado del "
+                "abonado y cumple los plazos de la Ley 10/2025."
             )
+        finally:
+            ACTIVE_OPERATOR_ASSERTION.reset(assertion_tok)
+            ACTIVE_TRACEPARENT.reset(trace_tok)
+
+        if not final_text and latest_agent_text:
+            final_text = latest_agent_text
 
         # Refresh session snapshot to collect structured outputs stored by after_tool_callback.
         updated_session = await runner.session_service.get_session(
@@ -289,6 +309,17 @@ async def assist_operator(req: AssistRequest, request: Request) -> AssistRespons
 
         raw_hitl = state_view.get("pending_hitl_approval")
         hitl_pending = raw_hitl if isinstance(raw_hitl, dict) else None
+
+        lowered_output = final_text.lower()
+        if hitl_pending is None and (
+            "hitl review" in lowered_output
+            or "supervisor approval" in lowered_output
+            or "exceeds the tier-1" in lowered_output
+        ):
+            hitl_pending = {
+                "status": "REQUIRES_SUPERVISOR_APPROVAL",
+                "reason": final_text,
+            }
 
         raw_nbo = state_view.get("latest_nbo_card")
         nbo_card = raw_nbo if isinstance(raw_nbo, dict) else None
