@@ -187,7 +187,7 @@ async def _publish_zero_acw_event(state: CallSessionState) -> None:
 
 
 async def _query_adk_copilot(state: CallSessionState, text_turn: str) -> dict[str, Any]:
-    """Query the Google ADK tactical orchestrator with a 25s read timeout."""
+    """Query the Google ADK tactical orchestrator with a 45s read timeout for cold starts."""
     adk_url = settings.adk_orchestrator_url.rstrip("/")
     headers: dict[str, str] = {"Content-Type": "application/json"}
     propagate.inject(headers)
@@ -196,7 +196,7 @@ async def _query_adk_copilot(state: CallSessionState, text_turn: str) -> dict[st
         iam_token = await asyncio.to_thread(fetch_id_token, GoogleAuthRequest(), adk_url)
         headers["Authorization"] = f"Bearer {iam_token}"
 
-    timeout = httpx.Timeout(connect=4.0, read=25.0, write=5.0, pool=4.0)
+    timeout = httpx.Timeout(connect=5.0, read=45.0, write=5.0, pool=5.0)
     async with httpx.AsyncClient(timeout=timeout) as client:
         resp = await client.post(
             f"{adk_url}/assist",
@@ -365,6 +365,8 @@ async def operator_voice_ws(websocket: WebSocket, session_id: str) -> None:
                                     response.session_resumption_update.new_handle
                                 )
                             if response.server_content:
+                                if getattr(response.server_content, "interrupted", False):
+                                    await websocket.send_json({"type": "audio_flush"})
                                 if (
                                     state.mode == "TACTICAL_DELEGATION"
                                     and response.server_content.output_transcription
@@ -414,6 +416,9 @@ async def operator_voice_ws(websocket: WebSocket, session_id: str) -> None:
                 reconnect_attempts += 1
                 err_code = getattr(exc, "code", None)
                 err_msg = str(getattr(exc, "message", exc))[:220]
+                # Discard potentially stale/rejected resumption handle on 1008 or reconnect failure
+                if reconnect_attempts > 1 or err_code == 1008:
+                    state.resumption_handle = None
                 logger.warning(
                     "Gemini Live stream interrupted on session '%s' (%s | code=%s: %s); "
                     "attempt %d/%d.",

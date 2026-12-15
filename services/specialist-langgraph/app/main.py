@@ -273,7 +273,16 @@ async def healthz() -> dict[str, str]:
 @app.get("/.well-known/agent-card.json")
 async def agent_card(request: Request) -> Response:
     """Serve the A2A v1.0 discovery Agent Card with ``application/a2a+json`` media type."""
-    base_url = str(request.base_url).rstrip("/")
+    forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    raw_base_url = str(request.base_url).rstrip("/")
+    hostname = request.url.hostname or ""
+    if hostname not in ("localhost", "127.0.0.1", "::1") and (
+        forwarded_proto == "https" or raw_base_url.startswith("http://")
+    ):
+        base_url = raw_base_url.replace("http://", "https://", 1)
+    else:
+        base_url = raw_base_url
+
     card: dict[str, Any] = {
         "name": "IberiaFibra FTTH & Billing Specialist",
         "description": (
