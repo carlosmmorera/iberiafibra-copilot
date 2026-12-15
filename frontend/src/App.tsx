@@ -31,6 +31,7 @@ export const App: React.FC = () => {
   const [utterance, setUtterance] = useState<string>("");
   const [legalBanner, setLegalBanner] = useState<string>("");
   const [micActive, setMicActive] = useState<boolean>(false);
+  const [reconnectNonce, setReconnectNonce] = useState<number>(0);
 
   const wsRef = useRef<WebSocket | null>(null);
   const debounceTimer = useRef<number | null>(null);
@@ -46,7 +47,7 @@ export const App: React.FC = () => {
     wsRef.current = ws;
 
     ws.onopen = () => setWsStatus("Conectado (WSS/Cloud)");
-    ws.onclose = () => setWsStatus("Desconectado");
+    ws.onclose = (evt) => setWsStatus(`Desconectado (código ${evt.code})`);
     ws.onerror = () => setWsStatus("Error de conexión BFF");
 
     ws.onmessage = async (evt) => {
@@ -87,7 +88,7 @@ export const App: React.FC = () => {
       ws.close();
       playbackCtxRef.current?.close();
     };
-  }, [role, customerDni]);
+  }, [role, customerDni, reconnectNonce]);
 
   const playPcm24k = (b64: string) => {
     const ctx = playbackCtxRef.current ?? new AudioContext({ sampleRate: 24000 });
@@ -129,6 +130,10 @@ export const App: React.FC = () => {
   const sendUtterance = () => {
     const textToSend = utterance.trim();
     if (!textToSend) return;
+    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+      setWsStatus("Desconectado — pulsa Reconectar antes de enviar");
+      return;
+    }
     setUtterance("");
     if (debounceTimer.current) window.clearTimeout(debounceTimer.current);
     debounceTimer.current = window.setTimeout(() => {
@@ -144,8 +149,17 @@ export const App: React.FC = () => {
         <div>
           <h1 style={{ margin: 0 }}>IberiaFibra Copiloto Táctico</h1>
           <small>
-            Estado: <strong>{wsStatus}</strong> · Transcripción IA activa (Aviso AEPD) · FPE Cliente:{" "}
-            <code>{fpeId}</code> · JWT: <code>{jwtPreview}</code>
+            Estado: <strong>{wsStatus}</strong>{" "}
+            {!wsStatus.startsWith("Conectado") && (
+              <button
+                onClick={() => setReconnectNonce((n) => n + 1)}
+                style={{ marginLeft: "0.4rem", cursor: "pointer" }}
+              >
+                Reconectar
+              </button>
+            )}{" "}
+            · Transcripción IA activa (Aviso AEPD) · FPE Cliente: <code>{fpeId}</code> · JWT:{" "}
+            <code>{jwtPreview}</code>
           </small>
         </div>
         <div style={{ display: "flex", gap: "0.5rem" }}>
