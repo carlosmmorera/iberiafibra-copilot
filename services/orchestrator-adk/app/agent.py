@@ -1,11 +1,11 @@
 """Google ADK 2.15+ tactical orchestrator agent for IberiaFibra Telecom."""
 
 import asyncio
-from contextvars import ContextVar
 import logging
 import os
 import threading
 import time
+from contextvars import ContextVar
 from typing import Any, Final
 
 import httpx

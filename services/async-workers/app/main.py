@@ -326,6 +326,7 @@ def _extract_mcp_tool_json(raw_body: str) -> dict[str, Any]:
                 continue
     return {}
 
+
 async def _create_salesforce_case_zero_acw(
     event: CallEndedPayload,
     claim_key: str,
@@ -423,6 +424,11 @@ async def handle_call_ended(envelope: PubSubPushEnvelope, request: Request) -> d
         crm_result: dict[str, Any] = {"mode": "ALREADY_ESCALATED_IN_CALL"}
         if not call_event.claim_key and summary.get("turn_count", 0) > 0:
             crm_result = await _create_salesforce_case_zero_acw(call_event, claim_key, summary)
+        logger.info(
+            "Zero-ACW CRM sync for session '%s': mode=%s",
+            call_event.session_id,
+            crm_result.get("mode", "UNKNOWN"),
+        )
 
         task_payload = VerifyFcrTaskPayload(
             session_id=call_event.session_id,

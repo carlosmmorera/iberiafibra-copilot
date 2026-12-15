@@ -18,13 +18,10 @@ import json
 import logging
 import os
 import re
-from typing import Any, Final, Literal, TypedDict
 import uuid
-
-from fastapi import FastAPI, Header, HTTPException, Request, Response
-from langgraph.checkpoint.memory import MemorySaver
-from langgraph.graph import END, StateGraph
-from pydantic import BaseModel, ConfigDict, Field
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any, Final, Literal, TypedDict
 
 from copilot_security.auth import OperatorTokenManager, TokenVerificationError
 from copilot_security.pii import PIISanitizer
@@ -33,6 +30,10 @@ from copilot_security.telemetry import (
     init_grafana_otel,
     shutdown_telemetry,
 )
+from fastapi import FastAPI, Header, HTTPException, Request, Response
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import END, StateGraph
+from pydantic import BaseModel, ConfigDict, Field
 
 logger = logging.getLogger("iberiafibra.specialist_langgraph")
 

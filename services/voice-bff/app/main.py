@@ -99,9 +99,11 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
 @app.on_event("shutdown")
 def _on_shutdown() -> None:
     shutdown_telemetry()
+
 
 tracer = init_grafana_otel("iberiafibra-voice-bff")
 
