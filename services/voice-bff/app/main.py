@@ -70,8 +70,8 @@ TACTICAL_DELEGATION_SYSTEM_PROMPT: Final[str] = (
 )
 
 ART50_DISCLOSURE_NOTICE: Final[str] = (
-    "Legal Notice (EU AI Act Art. 50): You are now being assisted by IberiaFibra's "
-    "artificial intelligence voice assistant for this guided verification."
+    "Aviso Legal (EU AI Act Art. 50): A partir de este momento será atendido por el asistente "
+    "de voz con inteligencia artificial de IberiaFibra para realizar esta verificación guiada."
 )
 
 
@@ -619,14 +619,14 @@ async def _dispatch_shadow_copilot_turn(
 ) -> None:
     """Invoke ADK orchestrator in Shadow Copilot mode and emit an enriched tactical card."""
     severity: Literal["INFO", "WARNING", "CRITICAL"] = "INFO"
-    title = "Copilot Tactical Card (ADK + A2A + MCP)"
+    title = "Tarjeta Táctica Co-piloto (ADK + A2A + MCP)"
     claim_key: str | None = None
     requires_supervisor = False
 
     try:
         adk_result = await _query_adk_copilot(state, text_turn)
         suggestion = str(adk_result.get("suggestion", "")).strip() or (
-            "No additional tactical action required."
+            "No se requiere acción táctica adicional."
         )
         raw_severity = str(adk_result.get("severity", "INFO"))
         if raw_severity in ("INFO", "WARNING", "CRITICAL"):
@@ -637,19 +637,19 @@ async def _dispatch_shadow_copilot_turn(
             claim_key = str(raw_claim)
             state.latest_claim_key = claim_key
         if requires_supervisor:
-            title = "HITL Supervisor Approval Required (>15.00 EUR)"
+            title = "Aprobación HITL de Supervisor Requerida (>15,00 EUR)"
             severity = "WARNING"
     except httpx.HTTPStatusError as exc:
         severity = "WARNING"
         suggestion = (
-            f"Local fallback mode active (orchestrator HTTP {exc.response.status_code}). "
-            "Verify subscriber status and uphold Spanish Law 10/2025 SLAs."
+            f"Modo respaldo local activo (orquestador HTTP {exc.response.status_code}). "
+            "Verifique el estado del abonado y respete los plazos de la Ley 10/2025."
         )
     except Exception as exc:
         severity = "WARNING"
         suggestion = (
-            f"Local fallback mode active (orchestrator unavailable: {type(exc).__name__}). "
-            "Verify subscriber status and uphold Spanish Law 10/2025 SLAs."
+            f"Modo respaldo local activo (orquestador no disponible: {type(exc).__name__}). "
+            "Verifique el estado del abonado y respete los plazos de la Ley 10/2025."
         )
 
     record_redacted_llm_span(tracer, state.session_id, "adk-copilot", text_turn, suggestion)

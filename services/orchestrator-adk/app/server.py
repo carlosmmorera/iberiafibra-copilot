@@ -49,7 +49,7 @@ logger = logging.getLogger("iberiafibra.orchestrator_server")
 
 APP_NAME: Final[str] = "iberiafibra_copilot"
 DEFAULT_SUGGESTION: Final[str] = (
-    "No additional tactical action required; continue standard call handling."
+    "No se requiere acción táctica adicional; continúe con la atención estándar."
 )
 COMPLAINT_KEYWORDS: Final[tuple[str, ...]] = (
     "outage",
@@ -327,11 +327,17 @@ async def assist_operator(req: AssistRequest, request: Request) -> AssistRespons
         raw_claim = state_view.get("latest_claim_key")
         claim_key = str(raw_claim) if raw_claim else None
 
-        requires_supervisor = hitl_pending is not None
+        sanitized_suggestion = PIISanitizer.redact_local(final_text or DEFAULT_SUGGESTION)
+        lowered_suggestion = sanitized_suggestion.lower()
+        a2a_hitl_triggered = "task_state_input_required" in lowered_suggestion or (
+            "supervisor" in lowered_suggestion
+            and ("15" in lowered_suggestion or "hitl" in lowered_suggestion)
+        )
+
+        requires_supervisor = hitl_pending is not None or a2a_hitl_triggered
         severity: Literal["INFO", "WARNING", "CRITICAL"] = (
             "WARNING" if (requires_supervisor or status == "FALLBACK") else "INFO"
         )
-        sanitized_suggestion = PIISanitizer.redact_local(final_text or DEFAULT_SUGGESTION)
         elapsed_ms = round((time.perf_counter_ns() - started_ns) / 1_000_000.0, 3)
 
         return AssistResponse(

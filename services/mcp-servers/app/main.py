@@ -426,6 +426,12 @@ async def escalate_case_to_salesforce(
                 "client_secret": sf_client_secret,
             },
         )
+        if token_resp.status_code >= 400:
+            logger.error(
+                "Salesforce OAuth2 token error (%s): %s",
+                token_resp.status_code,
+                token_resp.text[:500],
+            )
         token_resp.raise_for_status()
         sf_token = str(token_resp.json()["access_token"])
         sf_headers = {
