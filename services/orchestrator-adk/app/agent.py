@@ -1,22 +1,4 @@
-"""Google ADK 2.15+ tactical orchestrator agent for IberiaFibra Telecom.
-
-Coordinates real-time decision support for Tier-1 contact center operators during
-*Shadow Copilot* sessions on Gemini Enterprise Agent Platform (Agent Runtime).
-
-Architecture & Security Highlights:
-    1. **Zero-Trust Identity Propagation:** Attaches Google Cloud Run IAM ID tokens
-       (with in-memory TTL caching) and per-session signed RS256 operator JWT assertions
-       (``X-Operator-Assertion``) to every Streamable HTTP MCP tool invocation.
-    2. **Cross-Account & PCI-DSS Guardrails (``before_tool_callback``):** Deterministically
-       injects the BFF-verified ``verified_customer_id`` (FPE pseudonym) into customer-scoped
-       tool arguments, blocks PAN card sequences before they reach downstream tools, and
-       scrubs residual PII from free-text CRM summaries.
-    3. **Multi-Agent A2A v1.0 Delegation:** Routes multi-step FTTH optical diagnostics and
-       Human-in-the-Loop (HITL) courtesy-credit arbitration (>15.00 EUR Tier-1 cap) to the
-       checkpointed LangGraph specialist subagent via ``RemoteA2aAgent``.
-    4. **Regulatory Compliance:** Enforces Spanish Law 10/2025 (LSAC) cross-selling bans
-       during active complaints and EU AI Act Art. 50 Tactical Delegation guidance.
-"""
+"""Google ADK 2.15+ tactical orchestrator agent for IberiaFibra Telecom."""
 
 import asyncio
 import logging
@@ -45,8 +27,8 @@ DEFAULT_MCP_URL: Final[str] = "http://localhost:8001"
 DEFAULT_LANGGRAPH_A2A_URL: Final[str] = "http://localhost:8002"
 DEFAULT_ADK_MODEL: Final[str] = "gemini-3.8-flash"
 
-IAM_TOKEN_CACHE_TTL_SECONDS: Final[float] = 2400.0  # 40 min (< 60 min GCP OIDC lifetime)
-TIER1_MAX_CREDIT_EUR: Final[float] = 15.0
+IAM_TOKEN_CACHE_TTL_SECONDS: Final[float] = 2400.0
+TIER1_MAX_COURTESY_CREDIT_EUR: Final[float] = 15.0
 
 CUSTOMER_SCOPED_FLAT_TOOLS: Final[frozenset[str]] = frozenset(
     {"check_ftth_telemetry", "reset_ont_port"}
@@ -65,8 +47,8 @@ ORCHESTRATOR_SYSTEM_INSTRUCTION: Final[str] = (
     "and uphold statutory resolution SLAs (2 hours for basic service continuity outages, "
     "5 days for undue charges, and 15 business days for general complaints).\n"
     "2. EU AI Act Art. 50 & Tactical Delegation: When step-by-step guided diagnostics are "
-    "required (such as ONT optical LED verification), instruct the operator to activate Tactical"
-    " Delegation so the mandatory Art. 50 AI disclosure is delivered before voice handoff.\n"
+    "required (such as ONT optical LED verification), instruct the operator to activate Tactical "
+    "Delegation so the mandatory Art. 50 AI disclosure is delivered before voice handoff.\n"
     "3. RBAC & HITL Arbitration: Tier-1 operators are authorized up to 15.00 EUR for courtesy "
     "credits. For credits exceeding 15.00 EUR, deep FTTH optical diagnostics, or supervisor HITL "
     "review, delegate to 'iberiafibra_diagnostic_specialist' or invoke 'apply_courtesy_credit'.\n"
@@ -81,7 +63,7 @@ _iam_cache_lock = threading.Lock()
 _iam_token_cache: dict[str, tuple[str, float]] = {}
 
 
-def _get_cached_iam_id_token(audience: str) -> str:
+def get_cached_iam_id_token(audience: str) -> str:
     """Fetch and cache a Google Cloud Run IAM OIDC ID token for private service calls."""
     now = time.monotonic()
     with _iam_cache_lock:
@@ -101,16 +83,8 @@ def _mcp_header_provider(ctx: ReadonlyContext) -> dict[str, str]:
     use_iam = os.getenv("USE_GCP_IAM_TOKENS", "false").lower() == "true"
 
     if use_iam:
-        try:
-            id_token = _get_cached_iam_id_token(mcp_url)
-            headers["Authorization"] = f"Bearer {id_token}"
-        except Exception as exc:
-            logger.error(
-                "Failed to mint GCP IAM ID token for MCP target '%s' (%s).",
-                mcp_url,
-                type(exc).__name__,
-            )
-            raise
+        id_token = get_cached_iam_id_token(mcp_url)
+        headers["Authorization"] = f"Bearer {id_token}"
 
     assertion = ctx.state.get("operator_assertion_jwt", "")
     if assertion:
@@ -123,11 +97,12 @@ def _mcp_header_provider(ctx: ReadonlyContext) -> dict[str, str]:
     return headers
 
 
-async def _inject_a2a_iam_auth(request: httpx.Request) -> None:
-    request.headers.setdefault("A2A-Version", "1.0")
+async def _inject_a2a_outbound_headers(request: httpx.Request) -> None:
+    """Attach A2A v1.0 protocol version and Cloud Run IAM OIDC token on outbound A2A calls."""
+    request.headers["A2A-Version"] = "1.0"
     if os.getenv("USE_GCP_IAM_TOKENS", "false").lower() == "true":
         audience = f"{request.url.scheme}://{request.url.host}"
-        token = await asyncio.to_thread(_get_cached_iam_id_token, audience)
+        token = await asyncio.to_thread(get_cached_iam_id_token, audience)
         request.headers["Authorization"] = f"Bearer {token}"
 
 
@@ -147,23 +122,10 @@ def enforce_identity_before_tool(
 
     # 1. Prevent cross-account probing by overwriting target_customer_id from trusted session state.
     if tool.name in CUSTOMER_SCOPED_FLAT_TOOLS:
-        requested_id = args.get("target_customer_id")
-        if requested_id and requested_id != verified_customer:
-            logger.warning(
-                "Overrode mismatched target_customer_id on '%s' with session FPE identity.",
-                tool.name,
-            )
         args["target_customer_id"] = verified_customer
-
     elif tool.name in CUSTOMER_SCOPED_NESTED_TOOLS:
         req_payload = args.get("req")
         if isinstance(req_payload, dict):
-            requested_id = req_payload.get("target_customer_id")
-            if requested_id and requested_id != verified_customer:
-                logger.warning(
-                    "Overrode mismatched nested target_customer_id on '%s' with session FPE.",
-                    tool.name,
-                )
             req_payload["target_customer_id"] = verified_customer
 
     # 2. Defense-in-depth LSAC check when session state flags an active outage/billing complaint.
@@ -231,14 +193,19 @@ def build_orchestrator_agent() -> tuple[McpToolset, RemoteA2aAgent, LlmAgent]:
     langgraph_a2a_url = os.getenv("LANGGRAPH_A2A_URL", DEFAULT_LANGGRAPH_A2A_URL).rstrip("/")
     adk_model = os.getenv("ADK_MODEL", DEFAULT_ADK_MODEL)
 
+    # 20s startup/init timeout prevents premature cancellation during Cloud Run scaling
     toolset = McpToolset(
-        connection_params=StreamableHTTPConnectionParams(url=f"{mcp_url}/mcp"),
+        connection_params=StreamableHTTPConnectionParams(
+            url=f"{mcp_url}/mcp",
+            timeout=20.0,
+            sse_read_timeout=300.0,
+        ),
         header_provider=_mcp_header_provider,
     )
 
     a2a_http_client = httpx.AsyncClient(
-        timeout=15.0,
-        event_hooks={"request": [_inject_a2a_iam_auth]},
+        timeout=20.0,
+        event_hooks={"request": [_inject_a2a_outbound_headers]},
     )
 
     specialist = RemoteA2aAgent(

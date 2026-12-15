@@ -87,3 +87,26 @@ variable "grafana_otlp_auth" {
   sensitive   = true
   default     = ""
 }
+
+variable "demo_warm_instances" {
+  description = "Minimum warm Cloud Run instances (set to 1 during live demos to eliminate cold starts, 0 when idle)."
+  type        = number
+  default     = 1
+
+  validation {
+    condition     = var.demo_warm_instances >= 0 && var.demo_warm_instances <= 2
+    error_message = "demo_warm_instances must be between 0 and 2."
+  }
+}
+
+variable "gemini_live_model" {
+  description = "Gemini Live API model identifier for Tactical Delegation."
+  type        = string
+  default     = "gemini-3.8-live"
+}
+
+variable "adk_model" {
+  description = "Gemini model identifier for the Google ADK orchestrator."
+  type        = string
+  default     = "gemini-3.8-flash"
+}
