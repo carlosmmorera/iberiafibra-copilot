@@ -99,6 +99,14 @@ resource "google_cloud_run_v2_service" "mcp_servers" {
         name  = "SF_AGENT_ID"
         value = var.sf_agent_id
       }
+      env {
+        name  = "GRAFANA_OTLP_ENDPOINT"
+        value = var.grafana_otlp_endpoint
+      }
+      env {
+        name  = "GRAFANA_OTLP_AUTH"
+        value = var.grafana_otlp_auth
+      }
 
       dynamic "env" {
         for_each = var.sf_client_id != "" ? [1] : []
@@ -170,6 +178,14 @@ resource "google_cloud_run_v2_service" "specialist_langgraph" {
         name  = "GCP_REGION"
         value = var.region
       }
+      env {
+        name  = "GRAFANA_OTLP_ENDPOINT"
+        value = var.grafana_otlp_endpoint
+      }
+      env {
+        name  = "GRAFANA_OTLP_AUTH"
+        value = var.grafana_otlp_auth
+      }
     }
   }
 
@@ -221,6 +237,14 @@ resource "google_cloud_run_v2_service" "orchestrator_adk" {
       env {
         name  = "LANGGRAPH_A2A_URL"
         value = google_cloud_run_v2_service.specialist_langgraph.uri
+      }
+      env {
+        name  = "GRAFANA_OTLP_ENDPOINT"
+        value = var.grafana_otlp_endpoint
+      }
+      env {
+        name  = "GRAFANA_OTLP_AUTH"
+        value = var.grafana_otlp_auth
       }
       env {
         name = "GEMINI_API_KEY"
@@ -335,6 +359,7 @@ resource "google_cloud_run_v2_service" "voice_bff" {
 
   template {
     service_account = google_service_account.copilot_runtime.email
+    timeout = "3600s"
 
     scaling {
       min_instance_count = 0
@@ -455,4 +480,50 @@ resource "google_pubsub_subscription" "call_events_push" {
       audience              = google_cloud_run_v2_service.async_workers.uri
     }
   }
+}
+
+# Contact Center Console TypeScript (Nginx static frontend)
+resource "google_cloud_run_v2_service" "frontend" {
+  name     = "frontend"
+  location = var.region
+  ingress  = "INGRESS_TRAFFIC_ALL"
+  labels   = local.common_labels
+
+  template {
+    scaling {
+      min_instance_count = 0
+      max_instance_count = 2
+    }
+
+    containers {
+      image = local.bootstrap_image
+    }
+  }
+
+  lifecycle {
+    ignore_changes = [
+      template[0].containers[0].image,
+      client,
+      client_version,
+    ]
+  }
+
+  depends_on = [google_project_service.enabled_apis]
+}
+
+# Public access HTTPS/WSS (Frontend + Voice BFF)
+resource "google_cloud_run_v2_service_iam_member" "frontend_public" {
+  project  = var.project_id
+  location = var.region
+  name     = google_cloud_run_v2_service.frontend.name
+  role     = "roles/run.invoker"
+  member   = "allUsers"
+}
+
+resource "google_cloud_run_v2_service_iam_member" "voice_bff_public" {
+  project  = var.project_id
+  location = var.region
+  name     = google_cloud_run_v2_service.voice_bff.name
+  role     = "roles/run.invoker"
+  member   = "allUsers"
 }

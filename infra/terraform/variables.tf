@@ -74,3 +74,16 @@ variable "sf_client_secret" {
   sensitive   = true
   default     = ""
 }
+
+variable "grafana_otlp_endpoint" {
+  description = "Grafana Cloud OTLP HTTP endpoint (e.g., https://otlp-gateway-prod-eu-west-2.grafana.net/otlp)."
+  type        = string
+  default     = ""
+}
+
+variable "grafana_otlp_auth" {
+  description = "Basic auth header value for Grafana Cloud OTLP (Basic <base64>)."
+  type        = string
+  sensitive   = true
+  default     = ""
+}

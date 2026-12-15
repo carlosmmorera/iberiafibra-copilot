@@ -121,6 +121,7 @@ def _mcp_header_provider(ctx: ReadonlyContext) -> dict[str, str]:
 
 
 async def _inject_a2a_iam_auth(request: httpx.Request) -> None:
+    request.headers.setdefault("A2A-Version", "1.0")
     if os.getenv("USE_GCP_IAM_TOKENS", "false").lower() == "true":
         audience = f"{request.url.scheme}://{request.url.host}"
         token = await asyncio.to_thread(_get_cached_iam_id_token, audience)
