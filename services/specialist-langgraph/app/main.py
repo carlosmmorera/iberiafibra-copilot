@@ -81,10 +81,10 @@ def _diagnose_ftth_node(state: DiagnosticState) -> dict[str, Any]:
             }
         )
         recommendation = (
-            "Degraded optical signal detected (-29.4 dBm on OLT-MAD-04; threshold "
-            f"{OPTICAL_DEGRADATION_THRESHOLD_DBM:.1f} dBm, 4 drops in 24h). Initiate Tactical "
-            "Delegation (with EU AI Act Art. 50 disclosure) for guided ONT power-cycle and "
-            "schedule an automated 24-hour Cloud Tasks FCR verification."
+            "Señal óptica degradada detectada (-29,4 dBm en OLT-MAD-04; umbral "
+            f"{OPTICAL_DEGRADATION_THRESHOLD_DBM:.1f} dBm, 4 cortes en 24h). Active la "
+            "Delegación Táctica (con aviso legal EU AI Act Art. 50) para el reinicio guiado "
+            "de la ONT y programe la verificación automática FCR a 24 horas en Cloud Tasks."
         )
         return {
             "status": "TASK_STATE_COMPLETED",
@@ -109,9 +109,9 @@ def _arbitrate_billing_node(state: DiagnosticState) -> dict[str, Any]:
             return {
                 "status": "TASK_STATE_INPUT_REQUIRED",
                 "recommendation": (
-                    f"Proposed courtesy credit of {amount:.2f} EUR exceeds the Tier-1 operator "
-                    f"authorization cap ({TIER1_MAX_CREDIT_EUR:.2f} EUR). Task paused in "
-                    "HITL review awaiting explicit Supervisor approval."
+                    f"El abono de cortesía solicitado ({amount:.2f} EUR) supera el límite de "
+                    f"autorización del operador Tier-1 ({TIER1_MAX_CREDIT_EUR:.2f} EUR). Tarea "
+                    "pausada en revisión HITL a la espera de aprobación explícita de un Supervisor."
                 ),
             }
 
@@ -119,16 +119,16 @@ def _arbitrate_billing_node(state: DiagnosticState) -> dict[str, Any]:
             return {
                 "status": "TASK_STATE_COMPLETED",
                 "recommendation": (
-                    f"Supervisor HITL approval verified for {amount:.2f} EUR courtesy credit. "
-                    "Authorized to execute billing adjustment and log claim key in CRM."
+                    f"Aprobación HITL de Supervisor verificada para el abono de {amount:.2f} EUR. "
+                    "Autorizado para ejecutar el ajuste en factura y registrar la clave en CRM."
                 ),
             }
 
         return {
             "status": "TASK_STATE_COMPLETED",
             "recommendation": (
-                f"Billing dispute or credit ({amount:.2f} EUR) validated within Tier-1 policy "
-                f"limit ({TIER1_MAX_CREDIT_EUR:.2f} EUR); cleared for immediate execution."
+                f"Abono de facturación ({amount:.2f} EUR) validado dentro del límite Tier-1 "
+                f"({TIER1_MAX_CREDIT_EUR:.2f} EUR); autorizado para ejecución inmediata."
             ),
         }
 
@@ -140,9 +140,10 @@ def _evaluate_retention_node(state: DiagnosticState) -> dict[str, Any]:
         return {
             "status": "TASK_STATE_COMPLETED",
             "recommendation": (
-                "Retention workflow validated. Under Spanish Law 11/2022 Art. 70.2, pending "
-                "debt or commitment cannot block number portability. Check churn propensity via "
-                "billing-mcp only if no active outage or billing complaint is open (Law 10/2025)."
+                "Flujo de portabilidad y retención validado. Conforme a la Ley 11/2022 art. 70.2, "
+                "una deuda o permanencia pendiente no puede bloquear la portabilidad. Consulte la "
+                "propensión al abandono (Churn ML) y oferta NBO en billing-mcp solo si no existe "
+                "una avería o reclamación de cobro activa (prohibición Ley 10/2025)."
             ),
         }
 
@@ -224,18 +225,44 @@ class A2ASendMessageRequest(BaseModel):
     message: A2AMessage
 
 
-def _infer_category(explicit_category: Any, text_prompt: str) -> IssueCategory:
-    """Resolve issue category from structured data or bilingual text cues."""
+def _infer_category(
+    explicit_category: Any,
+    text_prompt: str,
+    fallback_category: IssueCategory | None = None,
+) -> IssueCategory:
+    """Resolve issue category prioritizing explicit data, then current turn text cues."""
     if isinstance(explicit_category, str):
         upper = explicit_category.strip().upper()
         if upper in ("FTTH", "BILLING", "RETENTION"):
             return upper  # type: ignore[return-value]
 
     lowered = text_prompt.lower()
-    if any(kw in lowered for kw in ("credit", "refund", "billing", "invoice", "abono", "factura")):
+    if any(
+        kw in lowered
+        for kw in ("credit", "refund", "billing", "invoice", "abono", "factura", "cobro", "recibo")
+    ):
         return "BILLING"
-    if any(kw in lowered for kw in ("retention", "portability", "cancel", "portabilidad", "baja")):
+    if any(
+        kw in lowered
+        for kw in (
+            "retention",
+            "portability",
+            "cancel",
+            "portabilidad",
+            "portar",
+            "baja",
+            "retencion",
+            "retención",
+            "tarifa",
+            "caro",
+            "descuento",
+            "permanencia",
+            "otro operador",
+        )
+    ):
         return "RETENTION"
+    if fallback_category is not None:
+        return fallback_category
     return "FTTH"
 
 
@@ -377,8 +404,9 @@ async def send_message(
     safe_text = PIISanitizer.redact_local(combined_text)
 
     category = _infer_category(
-        structured_data.get("issue_category") or prior_values.get("issue_category"),
+        structured_data.get("issue_category"),
         safe_text,
+        fallback_category=prior_values.get("issue_category"),
     )
     proposed_credit = _infer_credit_amount(
         structured_data.get("proposed_credit_eur"),
