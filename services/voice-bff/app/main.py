@@ -250,11 +250,12 @@ def _build_live_config(resumption_handle: str | None) -> types.LiveConnectConfig
     )
 
 
+@app.get("/health")
 @app.get("/healthz")
 async def healthz() -> dict[str, Any]:
     """Cloud Run readiness and liveness probe."""
     return {
-        "status": "healthy",
+        "status": "ok",
         "live_model": settings.gemini_live_model,
         "adk_url": settings.adk_orchestrator_url,
         "model_armor_enabled": armor.enabled,
