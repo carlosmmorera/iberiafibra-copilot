@@ -36,6 +36,9 @@ from google.adk.tools.tool_context import ToolContext
 from google.auth.transport.requests import Request as GoogleAuthRequest
 from google.oauth2.id_token import fetch_id_token
 
+if os.getenv("GEMINI_API_KEY", "").strip() and "GOOGLE_GENAI_USE_VERTEXAI" not in os.environ:
+    os.environ["GOOGLE_GENAI_USE_VERTEXAI"] = "false"
+
 logger = logging.getLogger("iberiafibra.orchestrator_adk")
 
 DEFAULT_MCP_URL: Final[str] = "http://localhost:8001"

@@ -6,6 +6,7 @@ dependencies = [
     "google-adk[a2a,mcp]>=2.15.0",
     "google-genai>=2.34.0,<3.0.0",
     "google-auth>=2.35.0",
+    "opentelemetry-util-genai>=0.1.0",
     "fastapi>=0.133.0,<1.0.0",
     "uvicorn[standard]>=0.32.0",
     "copilot-security",

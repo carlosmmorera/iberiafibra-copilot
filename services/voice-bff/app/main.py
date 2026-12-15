@@ -132,6 +132,7 @@ class CallSessionState:
         self.art50_disclosed: bool = False
         self.latest_claim_key: str | None = None
         self.acw_published: bool = False
+        self.degraded_audio_notified: bool = False
 
 
 def _sync_publish_pubsub(payload_bytes: bytes) -> None:
@@ -214,10 +215,23 @@ def _normalize_role(raw_role: str) -> RoleType:
     return "tier1_operator"
 
 
+def _create_genai_client(api_key: str) -> genai.Client:
+    """Instantiate Google Gen AI SDK pinned to v1beta for Gemini Live API compatibility."""
+    return genai.Client(
+        api_key=api_key,
+        vertexai=False,
+        http_options={"api_version": "v1beta"},
+    )
+
+
 def _build_live_config(resumption_handle: str | None) -> types.LiveConnectConfig:
-    """Create a Gemini Live API session configuration with transparent session resumption."""
+    """Create a Gemini Live API session configuration compatible with Gemini 3.8 Live."""
     return types.LiveConnectConfig(
         response_modalities=[types.Modality.AUDIO],
+        speech_config=types.SpeechConfig(
+            language_code="es-ES",
+        ),
+        output_audio_transcription=types.AudioTranscriptionConfig(),
         session_resumption=types.SessionResumptionConfig(
             handle=resumption_handle,
         ),
@@ -275,17 +289,27 @@ async def operator_voice_ws(websocket: WebSocket, session_id: str) -> None:
     api_key = settings.gemini_api_key.strip()
     live_model = settings.gemini_live_model
     live_enabled = settings.enable_live_voice
-    client = genai.Client(api_key=api_key) if (api_key and live_enabled) else None
+    client = _create_genai_client(api_key) if (api_key and live_enabled) else None
 
     async def handle_upstream_only() -> None:
         while True:
             raw_msg = await websocket.receive_text()
             event = _parse_client_event(raw_msg)
-            if event is not None:
-                await _process_operator_event(websocket, state, event, live_session=None)
+            if event is None:
+                continue
+            if event.get("type") == "reconnect_live" and client is not None:
+                return
+            await _process_operator_event(websocket, state, event, live_session=None)
 
     try:
         if client is None:
+            await websocket.send_json(
+                {
+                    "type": "live_status",
+                    "status": "degraded",
+                    "reason": "GEMINI_API_KEY no configurada o ENABLE_LIVE_VOICE=false.",
+                }
+            )
             await handle_upstream_only()
             return
 
@@ -295,22 +319,27 @@ async def operator_voice_ws(websocket: WebSocket, session_id: str) -> None:
             try:
                 async with client.aio.live.connect(model=live_model, config=config) as live_session:
                     reconnect_attempts = 0
+                    state.degraded_audio_notified = False
+                    await websocket.send_json(
+                        {"type": "live_status", "status": "connected", "model": live_model}
+                    )
 
                     async def upstream_loop(active_live: LiveSessionProtocol) -> None:
                         while True:
                             raw_msg = await websocket.receive_text()
                             event = _parse_client_event(raw_msg)
-                            if event is not None:
-                                await _process_operator_event(
-                                    websocket,
-                                    state,
-                                    event,
-                                    live_session=active_live,
-                                )
+                            if event is None:
+                                continue
+                            if event.get("type") == "reconnect_live":
+                                raise ConnectionResetError("Manual Live reconnect requested")
+                            await _process_operator_event(
+                                websocket,
+                                state,
+                                event,
+                                live_session=active_live,
+                            )
 
                     async def downstream_loop(active_live: LiveSessionProtocol) -> None:
-                        # Continue reading after turn_complete so SessionResumptionUpdate frames
-                        # arriving immediately after a turn are always captured.
                         async for response in active_live.receive():
                             if response.go_away:
                                 await websocket.send_json(
@@ -326,62 +355,98 @@ async def operator_voice_ws(websocket: WebSocket, session_id: str) -> None:
                                 state.resumption_handle = (
                                     response.session_resumption_update.new_handle
                                 )
-                            if response.server_content and response.server_content.model_turn:
-                                if state.mode != "TACTICAL_DELEGATION":
-                                    continue
-                                for part in response.server_content.model_turn.parts:
-                                    if part.inline_data and part.inline_data.data:
-                                        b64_audio = base64.b64encode(part.inline_data.data).decode(
-                                            "ascii"
-                                        )
-                                        await websocket.send_json(
-                                            {"type": "audio_out", "pcm24k_b64": b64_audio}
-                                        )
-                                    elif part.text:
-                                        await websocket.send_json(
-                                            {"type": "ai_caption", "text": part.text}
-                                        )
+                            if response.server_content:
+                                if (
+                                    state.mode == "TACTICAL_DELEGATION"
+                                    and response.server_content.output_transcription
+                                    and response.server_content.output_transcription.text
+                                ):
+                                    resp_text = response.server_content.output_transcription.text
+                                    await websocket.send_json(
+                                        {
+                                            "type": "ai_caption",
+                                            "text": resp_text,
+                                        }
+                                    )
+                                if response.server_content.model_turn:
+                                    if state.mode != "TACTICAL_DELEGATION":
+                                        continue
+                                    for part in response.server_content.model_turn.parts:
+                                        if part.inline_data and part.inline_data.data:
+                                            b64_audio = base64.b64encode(
+                                                part.inline_data.data
+                                            ).decode("ascii")
+                                            await websocket.send_json(
+                                                {"type": "audio_out", "pcm24k_b64": b64_audio}
+                                            )
+                                        elif part.text:
+                                            await websocket.send_json(
+                                                {"type": "ai_caption", "text": part.text}
+                                            )
+                        raise ConnectionResetError("Gemini Live downstream iterator ended")
 
-                    await asyncio.gather(
-                        upstream_loop(live_session),
-                        downstream_loop(live_session),
+                    upstream_task = asyncio.create_task(upstream_loop(live_session))
+                    downstream_task = asyncio.create_task(downstream_loop(live_session))
+                    done, pending = await asyncio.wait(
+                        {upstream_task, downstream_task},
+                        return_when=asyncio.FIRST_COMPLETED,
                     )
+                    for task in pending:
+                        task.cancel()
+                    for task in done:
+                        exc = task.exception()
+                        if exc is not None:
+                            raise exc
                     break
 
             except WebSocketDisconnect:
                 raise
             except Exception as exc:
                 reconnect_attempts += 1
+                err_code = getattr(exc, "code", None)
+                err_msg = str(getattr(exc, "message", exc))[:220]
                 logger.warning(
-                    "Gemini Live stream interrupted on session '%s' (%s); attempt %d/%d.",
+                    "Gemini Live stream interrupted on session '%s' (%s | code=%s: %s); "
+                    "attempt %d/%d.",
                     session_id,
                     type(exc).__name__,
+                    err_code,
+                    err_msg,
                     reconnect_attempts,
                     MAX_LIVE_RECONNECTS,
                 )
                 if reconnect_attempts > MAX_LIVE_RECONNECTS:
                     await websocket.send_json(
                         {
+                            "type": "live_status",
+                            "status": "degraded",
+                            "reason": f"{type(exc).__name__} ({err_code}): {err_msg}",
+                        }
+                    )
+                    await websocket.send_json(
+                        {
                             "type": "tactical_card",
                             "severity": "WARNING",
                             "title": "Voice Stream Degraded to Text Mode",
                             "body": (
-                                "Live audio channel unavailable after retries; continuing in "
-                                "text-assisted Shadow Copilot mode with full MCP/ADK tools."
+                                f"Live audio channel unavailable ({type(exc).__name__} "
+                                f"{err_code or ''}: {err_msg}); continuing in text-assisted "
+                                "Shadow Copilot mode with full MCP/ADK tools."
                             ),
                         }
                     )
                     await handle_upstream_only()
-                    return
+                    reconnect_attempts = 0
+                    continue
 
                 await websocket.send_json(
                     {
                         "type": "live_reconnecting",
                         "attempt": reconnect_attempts,
+                        "max_attempts": MAX_LIVE_RECONNECTS,
                         "has_resumption_handle": state.resumption_handle is not None,
                     }
                 )
-                # Back off 1.5s to allow transient 1011 / GoAway state to settle before resuming.
                 await asyncio.sleep(LIVE_RECONNECT_BACKOFF_SECONDS)
 
     except WebSocketDisconnect:
@@ -433,11 +498,22 @@ async def _process_operator_event(
         await websocket.send_json({"type": "audio_flush"})
         await websocket.send_json({"type": "mode_changed", "mode": "SHADOW_COPILOT"})
 
-    elif (
-        evt_type == "audio_chunk"
-        and state.mode == "TACTICAL_DELEGATION"
-        and live_session is not None
-    ):
+    elif evt_type == "audio_chunk" and state.mode == "TACTICAL_DELEGATION":
+        if live_session is None:
+            if not state.degraded_audio_notified:
+                state.degraded_audio_notified = True
+                await websocket.send_json(
+                    {
+                        "type": "tactical_card",
+                        "severity": "WARNING",
+                        "title": "Audio no enviado (Canal Live desconectado)",
+                        "body": (
+                            "El canal de voz Gemini Live está en modo degradado. Pulsa "
+                            "'Reconectar' o escribe el turno en el cuadro de texto."
+                        ),
+                    }
+                )
+            return
         encoded_pcm = str(event.get("pcm_b64", ""))
         if not encoded_pcm:
             return
@@ -528,6 +604,12 @@ async def _dispatch_shadow_copilot_turn(
         if requires_supervisor:
             title = "HITL Supervisor Approval Required (>15.00 EUR)"
             severity = "WARNING"
+    except httpx.HTTPStatusError as exc:
+        severity = "WARNING"
+        suggestion = (
+            f"Local fallback mode active (orchestrator HTTP {exc.response.status_code}). "
+            "Verify subscriber status and uphold Spanish Law 10/2025 SLAs."
+        )
     except Exception as exc:
         severity = "WARNING"
         suggestion = (
