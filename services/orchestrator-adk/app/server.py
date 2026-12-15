@@ -232,12 +232,22 @@ async def assist_operator(req: AssistRequest, request: Request) -> AssistRespons
                     final_text = "".join(part.text or "" for part in event.content.parts).strip()
         except Exception as exc:
             status = "FALLBACK"
+            err_code = getattr(exc, "code", None)
+            err_status = getattr(exc, "status", None)
+            err_msg = PIISanitizer.redact_local(str(getattr(exc, "message", exc)))[:220]
             span.set_status(trace.Status(trace.StatusCode.ERROR, type(exc).__name__))
-            logger.exception("ADK orchestrator run_async failed (%s).", type(exc).__name__)
+            logger.exception(
+                "ADK orchestrator run_async failed (%s | code=%s | status=%s): %s",
+                type(exc).__name__,
+                err_code,
+                err_status,
+                err_msg,
+            )
+            detail_tag = f"{type(exc).__name__} {err_code or ''}".strip()
             final_text = (
-                f"Local fallback active ({type(exc).__name__}): verify subscriber status via "
-                "MCP tools and adhere to Spanish Law 10/2025 SLAs before offering any retention "
-                "incentive."
+                f"Local fallback active ({detail_tag}: {err_msg}): verify subscriber status "
+                "via MCP tools and adhere to Spanish Law 10/2025 SLAs before offering any "
+                "retention incentive."
             )
 
         # Refresh session snapshot to collect structured outputs stored by after_tool_callback.

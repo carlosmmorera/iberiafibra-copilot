@@ -158,7 +158,6 @@ resource "google_cloud_run_v2_service" "mcp_servers" {
 }
 
 # LangGraph specialist (A2A v1.0)
-# max_instance_count = 1
 resource "google_cloud_run_v2_service" "specialist_langgraph" {
   name     = "specialist-langgraph"
   location = var.region
@@ -185,12 +184,29 @@ resource "google_cloud_run_v2_service" "specialist_langgraph" {
         value = var.region
       }
       env {
+        name  = "USE_GCP_IAM_TOKENS"
+        value = "true"
+      }
+      env {
+        name  = "MCP_BILLING_CRM_URL"
+        value = google_cloud_run_v2_service.mcp_servers.uri
+      }
+      env {
         name  = "GRAFANA_OTLP_ENDPOINT"
         value = var.grafana_otlp_endpoint
       }
       env {
         name  = "GRAFANA_OTLP_AUTH"
         value = var.grafana_otlp_auth
+      }
+      env {
+        name = "OPERATOR_JWT_PUBLIC_KEY"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.operator_jwt_public.secret_id
+            version = "latest"
+          }
+        }
       }
     }
   }
@@ -203,7 +219,10 @@ resource "google_cloud_run_v2_service" "specialist_langgraph" {
     ]
   }
 
-  depends_on = [google_project_service.enabled_apis]
+  depends_on = [
+    google_project_service.enabled_apis,
+    google_secret_manager_secret_version.operator_jwt_public_v1,
+  ]
 }
 
 # Google ADK Orchestrator 2.15+
@@ -231,6 +250,10 @@ resource "google_cloud_run_v2_service" "orchestrator_adk" {
       env {
         name  = "GCP_REGION"
         value = var.region
+      }
+      env {
+        name  = "GOOGLE_GENAI_USE_VERTEXAI"
+        value = "false"
       }
       env {
         name  = "USE_GCP_IAM_TOKENS"
@@ -450,6 +473,18 @@ resource "google_cloud_run_v2_service" "voice_bff" {
             version = "latest"
           }
         }
+      }
+      env {
+        name  = "GOOGLE_GENAI_USE_VERTEXAI"
+        value = "false"
+      }
+      env {
+        name  = "ENABLE_LIVE_VOICE"
+        value = "true"
+      }
+      env {
+        name  = "GEMINI_LIVE_MODEL"
+        value = "gemini-3.8-live"
       }
     }
   }
