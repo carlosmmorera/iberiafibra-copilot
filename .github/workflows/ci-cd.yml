@@ -68,14 +68,14 @@ jobs:
             --update-env-vars="WORKER_PUBLIC_URL=${WORKER_URL}" \
             --quiet
 
-          BFF_URL=$(gcloud run services describe voice-bff --region="${GCP_REGION}" --format='value(status.url)')
-          BFF_WS_URL="${BFF_URL/https:\/\//wss:\/\/}"
-
+          VOICE_BFF_URL=$(gcloud run services describe voice-bff --region="${GCP_REGION}" --format='value(status.url)')
           FRONTEND_IMAGE="${GCP_REGION}-docker.pkg.dev/${PROJECT_ID}/copilot-services/frontend:${{ github.sha }}"
+
           docker build -f frontend/Dockerfile \
-            --build-arg VITE_VOICE_BFF_WS_URL="${BFF_WS_URL}" \
-            -t "${FRONTEND_IMAGE}" .
+            --build-arg VITE_VOICE_BFF_URL="${VOICE_BFF_URL}" \
+            -t "${FRONTEND_IMAGE}" frontend
           docker push "${FRONTEND_IMAGE}"
+
           gcloud run services update frontend \
             --image="${FRONTEND_IMAGE}" \
             --region="${GCP_REGION}" \

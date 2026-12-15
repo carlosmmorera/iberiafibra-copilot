@@ -31,13 +31,14 @@ from collections.abc import AsyncIterator
 from typing import Any, Final, Literal, Protocol
 
 import google.cloud.pubsub_v1 as pubsub_v1
+import google.genai as genai
 import httpx
 from copilot_security.auth import OperatorIdentity, OperatorTokenManager, RoleType
 from copilot_security.model_armor import ModelArmorGuard
 from copilot_security.pii import PIISanitizer
 from copilot_security.telemetry import init_grafana_otel, record_redacted_llm_span
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from google import genai
+from fastapi.middleware.cors import CORSMiddleware
 from google.auth.transport.requests import Request as GoogleAuthRequest
 from google.genai import types
 from google.oauth2.id_token import fetch_id_token
@@ -86,6 +87,13 @@ class LiveSessionProtocol(Protocol):
 
 
 app = FastAPI(title="IberiaFibra Voice BFF", version="1.0.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["*"],
+)
 tracer = init_grafana_otel("iberiafibra-voice-bff")
 
 PRIVATE_KEY_PEM: Final[str] = settings.operator_jwt_private_key
@@ -179,7 +187,7 @@ async def _publish_zero_acw_event(state: CallSessionState) -> None:
 
 
 async def _query_adk_copilot(state: CallSessionState, text_turn: str) -> dict[str, Any]:
-    """Query the Google ADK tactical orchestrator and return its structured response."""
+    """Query the Google ADK tactical orchestrator with a 25s read timeout."""
     adk_url = settings.adk_orchestrator_url.rstrip("/")
     headers: dict[str, str] = {"Content-Type": "application/json"}
     propagate.inject(headers)
@@ -188,7 +196,8 @@ async def _query_adk_copilot(state: CallSessionState, text_turn: str) -> dict[st
         iam_token = await asyncio.to_thread(fetch_id_token, GoogleAuthRequest(), adk_url)
         headers["Authorization"] = f"Bearer {iam_token}"
 
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    timeout = httpx.Timeout(connect=4.0, read=25.0, write=5.0, pool=4.0)
+    async with httpx.AsyncClient(timeout=timeout) as client:
         resp = await client.post(
             f"{adk_url}/assist",
             headers=headers,
@@ -305,7 +314,7 @@ async def operator_voice_ws(websocket: WebSocket, session_id: str) -> None:
         if client is None:
             await websocket.send_json(
                 {
-                    "type": "live_status",
+                    "type": "voice_status",
                     "status": "degraded",
                     "reason": "GEMINI_API_KEY no configurada o ENABLE_LIVE_VOICE=false.",
                 }
@@ -321,7 +330,7 @@ async def operator_voice_ws(websocket: WebSocket, session_id: str) -> None:
                     reconnect_attempts = 0
                     state.degraded_audio_notified = False
                     await websocket.send_json(
-                        {"type": "live_status", "status": "connected", "model": live_model}
+                        {"type": "voice_status", "status": "CONNECTED", "model": live_model}
                     )
 
                     async def upstream_loop(active_live: LiveSessionProtocol) -> None:
@@ -418,9 +427,9 @@ async def operator_voice_ws(websocket: WebSocket, session_id: str) -> None:
                 if reconnect_attempts > MAX_LIVE_RECONNECTS:
                     await websocket.send_json(
                         {
-                            "type": "live_status",
-                            "status": "degraded",
-                            "reason": f"{type(exc).__name__} ({err_code}): {err_msg}",
+                            "type": "voice_status",
+                            "status": "DEGRADED",
+                            "detail": f"{type(exc).__name__}: {exc}",
                         }
                     )
                     await websocket.send_json(

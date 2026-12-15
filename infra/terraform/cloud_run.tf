@@ -45,7 +45,7 @@ locals {
   bootstrap_image = "us-docker.pkg.dev/cloudrun/container/hello"
 }
 
-# FastMCP (network, billing, knowledge, crm-bridge)
+# 1. FastMCP Tool Suite (network, billing, knowledge, crm-bridge)
 resource "google_cloud_run_v2_service" "mcp_servers" {
   name     = "mcp-servers"
   location = var.region
@@ -54,14 +54,24 @@ resource "google_cloud_run_v2_service" "mcp_servers" {
 
   template {
     service_account = google_service_account.copilot_runtime.email
+    timeout         = "120s"
 
     scaling {
-      min_instance_count = 0
+      min_instance_count = var.demo_warm_instances
       max_instance_count = 2
     }
 
     containers {
       image = local.bootstrap_image
+
+      resources {
+        limits = {
+          cpu    = "1000m"
+          memory = "1Gi"
+        }
+        cpu_idle          = false
+        startup_cpu_boost = true
+      }
 
       env {
         name  = "GOOGLE_CLOUD_PROJECT"
@@ -157,7 +167,7 @@ resource "google_cloud_run_v2_service" "mcp_servers" {
   ]
 }
 
-# LangGraph specialist (A2A v1.0)
+# 2. LangGraph Specialist Subagent (A2A v1.0)
 resource "google_cloud_run_v2_service" "specialist_langgraph" {
   name     = "specialist-langgraph"
   location = var.region
@@ -166,14 +176,24 @@ resource "google_cloud_run_v2_service" "specialist_langgraph" {
 
   template {
     service_account = google_service_account.copilot_runtime.email
+    timeout         = "120s"
 
     scaling {
-      min_instance_count = 0
+      min_instance_count = var.demo_warm_instances
       max_instance_count = 1
     }
 
     containers {
       image = local.bootstrap_image
+
+      resources {
+        limits = {
+          cpu    = "1000m"
+          memory = "1Gi"
+        }
+        cpu_idle          = false
+        startup_cpu_boost = true
+      }
 
       env {
         name  = "GOOGLE_CLOUD_PROJECT"
@@ -225,7 +245,7 @@ resource "google_cloud_run_v2_service" "specialist_langgraph" {
   ]
 }
 
-# Google ADK Orchestrator 2.15+
+# 3. Google ADK 2.15+ Tactical Orchestrator
 resource "google_cloud_run_v2_service" "orchestrator_adk" {
   name     = "orchestrator-adk"
   location = var.region
@@ -234,14 +254,24 @@ resource "google_cloud_run_v2_service" "orchestrator_adk" {
 
   template {
     service_account = google_service_account.copilot_runtime.email
+    timeout         = "180s"
 
     scaling {
-      min_instance_count = 0
+      min_instance_count = var.demo_warm_instances
       max_instance_count = 2
     }
 
     containers {
       image = local.bootstrap_image
+
+      resources {
+        limits = {
+          cpu    = "1000m"
+          memory = "1Gi"
+        }
+        cpu_idle          = false
+        startup_cpu_boost = true
+      }
 
       env {
         name  = "GOOGLE_CLOUD_PROJECT"
@@ -254,6 +284,10 @@ resource "google_cloud_run_v2_service" "orchestrator_adk" {
       env {
         name  = "GOOGLE_GENAI_USE_VERTEXAI"
         value = "false"
+      }
+      env {
+        name  = "ADK_MODEL"
+        value = var.adk_model
       }
       env {
         name  = "USE_GCP_IAM_TOKENS"
@@ -301,7 +335,7 @@ resource "google_cloud_run_v2_service" "orchestrator_adk" {
   ]
 }
 
-# Async Workers (Zero-ACW Pub/Sub + FCR verifying +24h Cloud Tasks)
+# 4. Async Workers (Zero-ACW Pub/Sub + 24h FCR Cloud Tasks)
 resource "google_cloud_run_v2_service" "async_workers" {
   name     = "async-workers"
   location = var.region
@@ -310,6 +344,7 @@ resource "google_cloud_run_v2_service" "async_workers" {
 
   template {
     service_account = google_service_account.copilot_runtime.email
+    timeout         = "120s"
 
     scaling {
       min_instance_count = 0
@@ -318,6 +353,14 @@ resource "google_cloud_run_v2_service" "async_workers" {
 
     containers {
       image = local.bootstrap_image
+
+      resources {
+        limits = {
+          cpu    = "1000m"
+          memory = "512Mi"
+        }
+        startup_cpu_boost = true
+      }
 
       env {
         name  = "GOOGLE_CLOUD_PROJECT"
@@ -379,7 +422,7 @@ resource "google_cloud_run_v2_service" "async_workers" {
   ]
 }
 
-# Proxy WebSocket Voice BFF
+# 5. Voice BFF WebSocket Proxy
 resource "google_cloud_run_v2_service" "voice_bff" {
   name     = "voice-bff"
   location = var.region
@@ -388,15 +431,24 @@ resource "google_cloud_run_v2_service" "voice_bff" {
 
   template {
     service_account = google_service_account.copilot_runtime.email
-    timeout = "3600s"
+    timeout         = "3600s"
 
     scaling {
-      min_instance_count = 0
+      min_instance_count = var.demo_warm_instances
       max_instance_count = 2
     }
 
     containers {
       image = local.bootstrap_image
+
+      resources {
+        limits = {
+          cpu    = "1000m"
+          memory = "1Gi"
+        }
+        cpu_idle          = false
+        startup_cpu_boost = true
+      }
 
       env {
         name  = "GOOGLE_CLOUD_PROJECT"
@@ -405,6 +457,18 @@ resource "google_cloud_run_v2_service" "voice_bff" {
       env {
         name  = "GCP_REGION"
         value = var.region
+      }
+      env {
+        name  = "GOOGLE_GENAI_USE_VERTEXAI"
+        value = "false"
+      }
+      env {
+        name  = "ENABLE_LIVE_VOICE"
+        value = "true"
+      }
+      env {
+        name  = "GEMINI_LIVE_MODEL"
+        value = var.gemini_live_model
       }
       env {
         name  = "USE_GCP_IAM_TOKENS"
@@ -474,18 +538,6 @@ resource "google_cloud_run_v2_service" "voice_bff" {
           }
         }
       }
-      env {
-        name  = "GOOGLE_GENAI_USE_VERTEXAI"
-        value = "false"
-      }
-      env {
-        name  = "ENABLE_LIVE_VOICE"
-        value = "true"
-      }
-      env {
-        name  = "GEMINI_LIVE_MODEL"
-        value = "gemini-3.8-live"
-      }
     }
   }
 
@@ -523,7 +575,7 @@ resource "google_pubsub_subscription" "call_events_push" {
   }
 }
 
-# Contact Center Console TypeScript (Nginx static frontend)
+# 6. Contact Center Console TypeScript (Nginx static frontend)
 resource "google_cloud_run_v2_service" "frontend" {
   name     = "frontend"
   location = var.region
@@ -538,6 +590,17 @@ resource "google_cloud_run_v2_service" "frontend" {
 
     containers {
       image = local.bootstrap_image
+
+      ports {
+        container_port = 8080
+      }
+
+      resources {
+        limits = {
+          cpu    = "1000m"
+          memory = "512Mi"
+        }
+      }
     }
   }
 

@@ -15,6 +15,7 @@ Key Responsibilities:
        populated by ``agent.py`` tool callbacks.
 """
 
+import asyncio
 import logging
 import os
 import time
@@ -26,6 +27,8 @@ import httpx
 from copilot_security.pii import PIISanitizer
 from copilot_security.telemetry import init_grafana_otel
 from fastapi import FastAPI, Request
+from google.adk.agents.context_cache_config import ContextCacheConfig
+from google.adk.apps.app import App
 from google.adk.runners import InMemoryRunner
 from google.genai import types
 from opentelemetry import propagate, trace
@@ -35,6 +38,7 @@ from app.agent import (
     DEFAULT_ADK_MODEL,
     DEFAULT_LANGGRAPH_A2A_URL,
     DEFAULT_MCP_URL,
+    get_cached_iam_id_token,
     root_agent,
 )
 
@@ -64,27 +68,52 @@ COMPLAINT_KEYWORDS: Final[tuple[str, ...]] = (
 )
 
 tracer = init_grafana_otel("iberiafibra-orchestrator-adk")
-runner = InMemoryRunner(agent=root_agent, app_name=APP_NAME)
+
+copilot_app = App(
+    name=APP_NAME,
+    root_agent=root_agent,
+    context_cache_config=ContextCacheConfig(
+        min_tokens=4096,
+        ttl_seconds=600,
+        cache_intervals=5,
+    ),
+)
+runner = InMemoryRunner(app=copilot_app)
+
+
+async def _build_iam_headers(target_url: str) -> dict[str, str]:
+    """Build IAM OIDC Authorization headers when running on private Cloud Run."""
+    if os.getenv("USE_GCP_IAM_TOKENS", "false").lower() != "true":
+        return {}
+    token = await asyncio.to_thread(get_cached_iam_id_token, target_url)
+    return {"Authorization": f"Bearer {token}"}
 
 
 async def _probe_downstream_dependencies() -> dict[str, str]:
-    """Check reachability of FastMCP and the LangGraph A2A v1.0 specialist endpoint."""
+    """Check authenticated reachability of FastMCP and the LangGraph A2A v1.0 Agent Card."""
     mcp_url = os.getenv("MCP_BILLING_CRM_URL", DEFAULT_MCP_URL).rstrip("/")
     a2a_url = os.getenv("LANGGRAPH_A2A_URL", DEFAULT_LANGGRAPH_A2A_URL).rstrip("/")
     statuses: dict[str, str] = {}
 
-    async with httpx.AsyncClient(timeout=1.5) as client:
+    async with httpx.AsyncClient(timeout=8.0) as client:
         try:
-            mcp_resp = await client.get(f"{mcp_url}/mcp")
-            # Streamable HTTP MCP returns 200, 400, 405, or 406 on bare GET when reachable.
-            statuses["fastmcp"] = (
-                "reachable" if mcp_resp.status_code < 500 else f"http_{mcp_resp.status_code}"
-            )
+            mcp_headers = await _build_iam_headers(mcp_url)
+            mcp_resp = await client.get(f"{mcp_url}/mcp", headers=mcp_headers)
+            if mcp_resp.status_code in (401, 403):
+                statuses["fastmcp"] = f"auth_denied_{mcp_resp.status_code}"
+            elif mcp_resp.status_code < 500:
+                statuses["fastmcp"] = "reachable"
+            else:
+                statuses["fastmcp"] = f"http_{mcp_resp.status_code}"
         except httpx.HTTPError as exc:
             statuses["fastmcp"] = f"unreachable:{type(exc).__name__}"
 
         try:
-            card_resp = await client.get(f"{a2a_url}/.well-known/agent-card.json")
+            a2a_headers = await _build_iam_headers(a2a_url)
+            card_resp = await client.get(
+                f"{a2a_url}/.well-known/agent-card.json",
+                headers=a2a_headers,
+            )
             statuses["langgraph_a2a"] = (
                 "reachable" if card_resp.status_code == 200 else f"http_{card_resp.status_code}"
             )
