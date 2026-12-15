@@ -12,6 +12,7 @@ import binascii
 import logging
 import re
 from dataclasses import dataclass
+from typing import Any
 
 from google.api_core.client_options import ClientOptions
 from google.api_core.exceptions import GoogleAPICallError
@@ -138,6 +139,40 @@ class ModelArmorGuard:
             return GuardResult(allowed=False, reason="LOCAL_INJECTION_BLOCK", sanitized_text="")
         return GuardResult(allowed=True, reason="OK", sanitized_text=original_text)
 
+    @staticmethod
+    def _extract_leaf_filter_results(filter_res: Any) -> list[tuple[str, Any]]:
+        """Resolve the active oneof filter result, unwrapping SdpFilterResult sub-messages."""
+        pb_msg = getattr(filter_res, "_pb", None)
+        active_oneof = pb_msg.WhichOneof("filter_result") if pb_msg is not None else None
+
+        if isinstance(active_oneof, str):
+            sub_res = getattr(filter_res, active_oneof, None)
+            if sub_res is None:
+                return []
+            if active_oneof == "sdp_filter_result":
+                sdp_pb = getattr(sub_res, "_pb", None)
+                sdp_active = sdp_pb.WhichOneof("result") if sdp_pb is not None else None
+                if isinstance(sdp_active, str):
+                    leaf = getattr(sub_res, sdp_active, None)
+                    return [(f"{active_oneof}.{sdp_active}", leaf)] if leaf is not None else []
+                return []
+            return [(active_oneof, sub_res)]
+
+        # Fallback for MagicMock objects in offline unit tests
+        leaves: list[tuple[str, Any]] = []
+        for attr_name in _FILTER_RESULT_ATTRS:
+            sub_res = getattr(filter_res, attr_name, None)
+            if sub_res is None:
+                continue
+            if attr_name == "sdp_filter_result":
+                for sdp_attr in ("inspect_result", "deidentify_result"):
+                    leaf = getattr(sub_res, sdp_attr, None)
+                    if leaf is not None:
+                        leaves.append((f"{attr_name}.{sdp_attr}", leaf))
+            else:
+                leaves.append((attr_name, sub_res))
+        return leaves
+
     def screen_text(self, text: str) -> GuardResult:
         """Synchronously screen user or transcript text under strict fail-closed semantics."""
         if not text or not text.strip():
@@ -180,17 +215,16 @@ class ModelArmorGuard:
             )
 
         for filter_key, filter_res in result.filter_results.items():
-            for attr_name in _FILTER_RESULT_ATTRS:
-                sub_res = getattr(filter_res, attr_name, None)
-                if sub_res is None:
-                    continue
-                if sub_res.execution_state == modelarmor_v1.FilterExecutionState.EXECUTION_SKIPPED:
+            for attr_name, sub_res in self._extract_leaf_filter_results(filter_res):
+                exec_state = getattr(sub_res, "execution_state", None)
+                if exec_state == modelarmor_v1.FilterExecutionState.EXECUTION_SKIPPED:
                     return GuardResult(
                         allowed=False,
                         reason=f"FAIL_CLOSED_SKIPPED:{filter_key}:{attr_name}",
                         sanitized_text="",
                     )
-                if sub_res.match_state == modelarmor_v1.FilterMatchState.MATCH_FOUND:
+                match_state = getattr(sub_res, "match_state", None)
+                if match_state == modelarmor_v1.FilterMatchState.MATCH_FOUND:
                     return GuardResult(
                         allowed=False,
                         reason=f"MODEL_ARMOR_SUBFILTER_MATCH:{filter_key}:{attr_name}",

@@ -220,7 +220,6 @@ def _build_live_config(resumption_handle: str | None) -> types.LiveConnectConfig
         response_modalities=[types.Modality.AUDIO],
         session_resumption=types.SessionResumptionConfig(
             handle=resumption_handle,
-            transparent=True,
         ),
         system_instruction=types.Content(
             parts=[types.Part.from_text(text=TACTICAL_DELEGATION_SYSTEM_PROMPT)]
@@ -481,7 +480,7 @@ async def _process_operator_event(
                     "copilot.speaker": speaker,
                 }
             )
-            guard = armor.screen_text("\n".join(state.transcript_window[-4:]))
+            guard = await armor.ascreen_text("\n".join(state.transcript_window[-4:]))
             if not guard.allowed:
                 span.set_attribute("copilot.guardrail_blocked", guard.reason)
                 await websocket.send_json(
