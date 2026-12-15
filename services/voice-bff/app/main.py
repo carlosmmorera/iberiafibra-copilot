@@ -36,7 +36,11 @@ import httpx
 from copilot_security.auth import OperatorIdentity, OperatorTokenManager, RoleType
 from copilot_security.model_armor import ModelArmorGuard
 from copilot_security.pii import PIISanitizer
-from copilot_security.telemetry import init_grafana_otel, record_redacted_llm_span
+from copilot_security.telemetry import (
+    init_grafana_otel,
+    record_redacted_llm_span,
+    shutdown_telemetry,
+)
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from google.auth.transport.requests import Request as GoogleAuthRequest
@@ -94,6 +98,11 @@ app.add_middleware(
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
+
+@app.on_event("shutdown")
+def _on_shutdown() -> None:
+    shutdown_telemetry()
+
 tracer = init_grafana_otel("iberiafibra-voice-bff")
 
 PRIVATE_KEY_PEM: Final[str] = settings.operator_jwt_private_key
@@ -139,6 +148,7 @@ class CallSessionState:
         self.transcript_window: list[str] = []
         self.art50_disclosed: bool = False
         self.latest_claim_key: str | None = None
+        self.latest_call_intent: str = "general_inquiry"
         self.acw_published: bool = False
         self.degraded_audio_notified: bool = False
 
@@ -170,6 +180,7 @@ async def _publish_zero_acw_event(state: CallSessionState) -> None:
             "customer_id": state.identity.verified_customer_id,
             "operator_id": state.identity.operator_id,
             "operator_role": state.identity.role,
+            "call_intent": state.latest_call_intent,
             "redacted_transcript": redacted_lines,
             "art50_disclosed": state.art50_disclosed,
             "claim_key": state.latest_claim_key,
@@ -196,7 +207,7 @@ async def _query_adk_copilot(state: CallSessionState, text_turn: str) -> dict[st
         iam_token = await asyncio.to_thread(fetch_id_token, GoogleAuthRequest(), adk_url)
         headers["Authorization"] = f"Bearer {iam_token}"
 
-    timeout = httpx.Timeout(connect=5.0, read=45.0, write=5.0, pool=5.0)
+    timeout = httpx.Timeout(connect=5.0, read=65.0, write=5.0, pool=5.0)
     async with httpx.AsyncClient(timeout=timeout) as client:
         resp = await client.post(
             f"{adk_url}/assist",
@@ -563,6 +574,13 @@ async def _process_operator_event(
             return
 
         state.transcript_window.append(f"{speaker}: {text_turn}")
+        lowered_turn = text_turn.lower()
+        if any(k in lowered_turn for k in ("fibra", "ont", "los", "corta", "avería", "averia")):
+            state.latest_call_intent = "outage_complaint"
+        elif any(k in lowered_turn for k in ("abono", "factura", "cobro", "recibo")):
+            state.latest_call_intent = "billing_dispute"
+        elif any(k in lowered_turn for k in ("portar", "portabilidad", "baja")):
+            state.latest_call_intent = "portability_retention"
 
         with tracer.start_as_current_span("bff.transcript_turn") as span:
             span.set_attributes(

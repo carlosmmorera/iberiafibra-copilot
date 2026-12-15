@@ -404,6 +404,14 @@ resource "google_cloud_run_v2_service" "async_workers" {
           }
         }
       }
+      env {
+        name  = "GRAFANA_OTLP_ENDPOINT"
+        value = var.grafana_otlp_endpoint
+      }
+      env {
+        name  = "GRAFANA_OTLP_AUTH"
+        value = var.grafana_otlp_auth
+      }
     }
   }
 
@@ -537,6 +545,14 @@ resource "google_cloud_run_v2_service" "voice_bff" {
             version = "latest"
           }
         }
+      }
+      env {
+        name  = "GRAFANA_OTLP_ENDPOINT"
+        value = var.grafana_otlp_endpoint
+      }
+      env {
+        name  = "GRAFANA_OTLP_AUTH"
+        value = var.grafana_otlp_auth
       }
     }
   }

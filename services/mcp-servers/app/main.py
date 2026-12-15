@@ -403,6 +403,13 @@ async def escalate_case_to_salesforce(
         sf_client_secret = settings.sf_client_secret.strip()
 
         if not settings.salesforce_configured:
+            logger.warning(
+                "Salesforce credentials incomplete (domain=%s, client_id=%s, client_secret=%s); "
+                "using LOCAL_SANDBOX_SIMULATION.",
+                bool(sf_my_domain),
+                bool(sf_client_id),
+                bool(sf_client_secret),
+            )
             span.set_attribute("crm.mode", "LOCAL_SANDBOX_SIMULATION")
             return {
                 "mode": "LOCAL_SANDBOX_SIMULATION",
@@ -426,6 +433,7 @@ async def escalate_case_to_salesforce(
             "Content-Type": "application/json",
         }
 
+        agentforce_note = ""
         if sf_agent_id:
             session_id: str | None = None
             try:
@@ -456,13 +464,14 @@ async def escalate_case_to_salesforce(
                         },
                     )
                     if msg_resp.status_code == 200:
-                        reply = _extract_agentforce_reply(msg_resp.json())
-                        span.set_attribute("crm.mode", "AGENTFORCE_AGENT_API")
-                        return {
-                            "mode": "AGENTFORCE_AGENT_API",
-                            "claim_key": claim_key,
-                            "result": reply,
-                        }
+                        agentforce_note = _extract_agentforce_reply(msg_resp.json())
+                        if "500" in agentforce_note and len(agentforce_note) >= 15:
+                            span.set_attribute("crm.mode", "AGENTFORCE_AGENT_API")
+                            return {
+                                "mode": "AGENTFORCE_AGENT_API",
+                                "claim_key": claim_key,
+                                "result": agentforce_note,
+                            }
             except (httpx.HTTPError, KeyError, ValueError) as exc:
                 logger.warning(
                     "Salesforce Agent API v1 unavailable (%s); "
