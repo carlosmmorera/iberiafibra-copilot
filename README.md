@@ -64,33 +64,33 @@ The solution decouples real-time audio streaming, multi-agent reasoning, tool go
 ```mermaid
 flowchart TB
     subgraph Client["1. Operator Console (React 18 + TypeScript + WebAudio)"]
-        UI[Tactical HUD & Security Inspector]
-        Audio[16kHz PCM Capture / 24kHz Playback / <150ms Barge-In]
+        UI["Tactical HUD & Security Inspector"]
+        Audio["16kHz PCM Capture / 24kHz Playback / <150ms Barge-In"]
     end
 
     subgraph BFF["2. Real-Time Voice & Security BFF (Cloud Run - FastAPI)"]
-        Proxy[WebSocket Duplex Proxy]
-        Armor[Fail-Closed Model Armor Wrapper + Base64/Hex Decoder]
-        PII[3-Tier PII Sanitizer: Regex + Cloud DLP FPE + PCI Block]
-        JWT[RS256 Operator JWT Minter]
+        Proxy["WebSocket Duplex Proxy"]
+        Armor["Fail-Closed Model Armor Wrapper + Base64/Hex Decoder"]
+        PII["3-Tier PII Sanitizer: Regex + Cloud DLP FPE + PCI Block"]
+        JWT["RS256 Operator JWT Minter"]
     end
 
     subgraph Agents["3. Hybrid Multi-Agent Orchestration"]
-        Live[Gemini 3.8 Live API\ngemini-3.8-live]
-        ADK[Google ADK 2.15+ Orchestrator\ngemini-3.8-flash + before_tool_callback]
-        LG[LangGraph Specialist Subagent\nCheckpointed HITL StateGraph]
+        Live["Gemini 3.8 Live API<br/>gemini-3.8-live"]
+        ADK["Google ADK 2.15+ Orchestrator<br/>gemini-3.8-flash + before_tool_callback"]
+        LG["LangGraph Specialist Subagent<br/>Checkpointed HITL StateGraph"]
     end
 
     subgraph Tools["4. FastMCP 3.4+ Suite, CRM, ML & Async Workers"]
-        MCP[FastMCP Streamable HTTP /mcp\nnetwork | knowledge | billing | crm-bridge]
-        SF[Salesforce Agentforce Agent API v1\n+ REST v62.0 Auto-Fallback]
-        ML[LightGBM Churn & NBO Service\n<20ms + LSAC Guardrail]
-        Async[Cloud Pub/Sub -> Async Worker -> Cloud Tasks +24h FCR]
+        MCP["FastMCP Streamable HTTP /mcp<br/>network | knowledge | billing | crm-bridge"]
+        SF["Salesforce Agentforce Agent API v1<br/>+ REST v62.0 Auto-Fallback"]
+        ML["LightGBM Churn & NBO Service<br/><20ms + LSAC Guardrail"]
+        Async["Cloud Pub/Sub -> Async Worker -> Cloud Tasks +24h FCR"]
     end
 
     subgraph Obs["5. Observability & AgentOps"]
-        OTel[OpenTelemetry GenAI -> Grafana Cloud]
-        MLflow[MLflow 3.x Offline CI/CD & Online Trace Audit]
+        OTel["OpenTelemetry GenAI -> Grafana Cloud"]
+        MLflow["MLflow 3.x Offline CI/CD & Online Trace Audit"]
     end
 
     UI <-->|WSS JSON / PCM| Proxy
@@ -98,7 +98,7 @@ flowchart TB
     Proxy --> Armor --> PII
     PII <-->|Duplex Audio + SessionResumption| Live
     PII <-->|Shadow Copilot /assist + W3C traceparent| ADK
-    ADK <-->|A2A v1.0 HTTP+JSON\n/.well-known/agent-card.json| LG
+    ADK <-->|A2A v1.0 HTTP+JSON<br/>/.well-known/agent-card.json| LG
     ADK <-->|Streamable HTTP + GCP IAM + X-Operator-Assertion| MCP
     MCP <--> SF
     MCP <--> ML
