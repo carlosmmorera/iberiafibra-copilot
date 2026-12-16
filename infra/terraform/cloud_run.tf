@@ -579,7 +579,7 @@ resource "google_pubsub_subscription" "call_events_push" {
   name  = "call-events-worker-sub"
   topic = google_pubsub_topic.call_events.id
 
-  ack_deadline_seconds = 30
+  ack_deadline_seconds = 60
 
   push_config {
     push_endpoint = "${google_cloud_run_v2_service.async_workers.uri}/pubsub/call-ended"

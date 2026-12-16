@@ -13,6 +13,7 @@ isolation against the session's FPE-pseudonymized customer identifier, and
 end-to-end W3C ``traceparent`` propagation into Grafana Cloud OpenTelemetry spans.
 """
 
+import asyncio
 import functools
 import logging
 import uuid
@@ -46,10 +47,16 @@ SALESFORCE_API_VERSION: Final[str] = "v62.0"
 SALESFORCE_AGENT_API_BASE: Final[str] = "https://api.salesforce.com/einstein/ai-agent/v1"
 
 _HTTP_TIMEOUT: Final[httpx.Timeout] = httpx.Timeout(
-    connect=2.0,
-    read=8.0,
+    connect=3.0,
+    read=15.0,
     write=5.0,
-    pool=2.0,
+    pool=3.0,
+)
+_AGENTFORCE_TIMEOUT: Final[httpx.Timeout] = httpx.Timeout(
+    connect=3.0,
+    read=30.0,
+    write=5.0,
+    pool=3.0,
 )
 _HTTP_LIMITS: Final[httpx.Limits] = httpx.Limits(
     max_connections=50,
@@ -371,6 +378,25 @@ def _extract_agentforce_reply(payload: Mapping[str, Any]) -> str:
     return str(raw_msg)
 
 
+async def _cleanup_agentforce_session(
+    client: httpx.AsyncClient,
+    session_id: str,
+    headers: dict[str, str],
+) -> None:
+    """Best-effort async session teardown without delaying the MCP response."""
+    try:
+        await client.delete(
+            f"{SALESFORCE_AGENT_API_BASE}/sessions/{session_id}",
+            headers=headers,
+            timeout=5.0,
+        )
+    except httpx.HTTPError as cleanup_exc:
+        logger.debug(
+            "Best-effort Agentforce session cleanup failed (%s).",
+            type(cleanup_exc).__name__,
+        )
+
+
 @mcp.tool()
 async def escalate_case_to_salesforce(
     subject: Annotated[str, Field(min_length=3, max_length=200, description="Case subject")],
@@ -451,6 +477,7 @@ async def escalate_case_to_salesforce(
                 session_resp = await client.post(
                     f"{SALESFORCE_AGENT_API_BASE}/agents/{sf_agent_id}/sessions",
                     headers=sf_headers,
+                    timeout=_AGENTFORCE_TIMEOUT,
                     json={
                         "externalSessionKey": str(uuid.uuid4()),
                         "instanceConfig": {"endpoint": f"https://{sf_my_domain}"},
@@ -462,6 +489,7 @@ async def escalate_case_to_salesforce(
                     msg_resp = await client.post(
                         f"{SALESFORCE_AGENT_API_BASE}/sessions/{session_id}/messages",
                         headers=sf_headers,
+                        timeout=_AGENTFORCE_TIMEOUT,
                         json={
                             "message": {
                                 "sequenceId": 1,
@@ -477,29 +505,34 @@ async def escalate_case_to_salesforce(
                     if msg_resp.status_code == 200:
                         reply = _extract_agentforce_reply(msg_resp.json())
                         span.set_attribute("crm.mode", "AGENTFORCE_AGENT_API")
+                        logger.info(
+                            "Salesforce Agentforce case created | claim_key=%s | session=%s",
+                            claim_key,
+                            session_id,
+                        )
                         return {
                             "mode": "AGENTFORCE_AGENT_API",
                             "claim_key": claim_key,
                             "result": reply,
                         }
+                else:
+                    logger.warning(
+                        "Salesforce Agentforce session init returned HTTP %s: %s",
+                        session_resp.status_code,
+                        session_resp.text[:200],
+                    )
             except (httpx.HTTPError, KeyError, ValueError) as exc:
                 logger.warning(
-                    "Salesforce Agent API v1 unavailable (%s); "
+                    "Salesforce Agent API v1 unavailable (%s: %s); "
                     "switching to deterministic REST fallback.",
                     type(exc).__name__,
+                    str(exc)[:160],
                 )
             finally:
                 if session_id is not None:
-                    try:
-                        await client.delete(
-                            f"{SALESFORCE_AGENT_API_BASE}/sessions/{session_id}",
-                            headers=sf_headers,
-                        )
-                    except httpx.HTTPError as cleanup_exc:
-                        logger.debug(
-                            "Best-effort Agentforce session cleanup failed (%s).",
-                            type(cleanup_exc).__name__,
-                        )
+                    asyncio.create_task(
+                        _cleanup_agentforce_session(client, session_id, sf_headers)
+                    )
 
         try:
             rest_resp = await client.post(

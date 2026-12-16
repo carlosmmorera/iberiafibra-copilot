@@ -132,7 +132,24 @@ async def _probe_fastmcp(client: httpx.AsyncClient, mcp_url: str) -> str:
     """Check authenticated reachability of the FastMCP server."""
     try:
         headers = await _build_iam_headers(mcp_url)
-        resp = await client.get(f"{mcp_url}/mcp", headers=headers)
+        resp = await client.post(
+            f"{mcp_url}/mcp", 
+            headers={
+                **headers, 
+                "Content-Type": "application/json", 
+                "Accept": "application/json, text/event-stream"
+            }, 
+            json={
+                "jsonrpc": "2.0", 
+                "id": 1, 
+                "method": "initialize", 
+                "params": {
+                    "protocolVersion": "2024-11-05", 
+                    "capabilities": {}, 
+                    "clientInfo": {"name": "adk-probe", "version": "1.0"}
+                    }
+                }
+            )
         if resp.status_code in (401, 403):
             return f"auth_denied_{resp.status_code}"
         if resp.status_code < 500:

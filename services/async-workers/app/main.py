@@ -2,12 +2,13 @@
 
 Consumes redacted call-completion events from Google Cloud Pub/Sub (``call-events``)
 and orchestrates post-call automation to reduce After-Call Work (ACW) from ~115s to <20s:
-    1. **Zero-ACW Summary & LSAC Compliance (``/pubsub/call-ended``):** Validates and
-       re-sanitizes incoming Pub/Sub push messages, ensures a Spanish Law 10/2025 (LSAC)
-       claim identification key (``IBF-*``) is present, records EU AI Act Art. 50
-       voice-delegation audit metadata, and schedules an idempotent deferred task in
-       Google Cloud Tasks (``post-call-followups``) for ``+24 hours``.
-    2. **True Backend FCR & GDPR Purge (``/tasks/verify-fcr-24h``):** Executes 24 hours
+1. **Zero-ACW Summary & LSAC Compliance (``/pubsub/call-ended``):** Validates and
+       re-sanitizes incoming Pub/Sub push messages, ensures a deterministic Spanish
+       Law 10/2025 (LSAC) claim identification key (``IBF-*``) is present, creates
+       the Salesforce Case via FastMCP, records EU AI Act Art. 50 audit metadata,
+       and schedules an idempotent deferred task in Google Cloud Tasks
+       (``post-call-followups``) for ``+24 hours``.
+2. **True Backend FCR & GDPR Purge (``/tasks/verify-fcr-24h``):** Executes 24 hours
        after call closure to verify whether the subscriber's FTTH optical line remained
        stable (zero drops / healthy RX dBm via ``network-mcp``) and purges transient
        session state in compliance with GDPR data-minimization rules.
@@ -21,7 +22,9 @@ import json
 import logging
 import os
 import re
+import time
 import uuid
+from contextlib import asynccontextmanager
 from typing import Any, Final
 
 import google.cloud.tasks_v2 as tasks_v2
@@ -37,21 +40,44 @@ from google.protobuf import timestamp_pb2
 from opentelemetry import propagate
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+LOG_LEVEL: Final[str] = os.getenv("LOG_LEVEL", "INFO").upper()
+logging.basicConfig(level=LOG_LEVEL)
 logger = logging.getLogger("iberiafibra.async_workers")
+logger.setLevel(LOG_LEVEL)
 
 DEFAULT_REGION: Final[str] = "europe-west1"
 DEFAULT_QUEUE_NAME: Final[str] = "post-call-followups"
 DEFAULT_FCR_DELAY_HOURS: Final[int] = 24
+OIDC_CACHE_TTL_SECONDS: Final[float] = 3000.0
 TASK_ID_SANITIZE_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9_-]")
 
 tracer = init_grafana_otel("iberiafibra-async-workers")
-app = FastAPI(
-    title="IberiaFibra Zero-ACW & 24h FCR Worker",
-    version="1.0.0",
-)
 
 _tasks_client: tasks_v2.CloudTasksClient | None = None
 _token_manager: OperatorTokenManager | None = None
+_http_client: httpx.AsyncClient | None = None
+_oidc_token_cache: dict[str, tuple[str, float]] = {}
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    """Manage shared async HTTP connection pool across worker requests."""
+    global _http_client
+    _http_client = httpx.AsyncClient(
+        limits=httpx.Limits(max_connections=50, max_keepalive_connections=20),
+    )
+    try:
+        yield
+    finally:
+        await _http_client.aclose()
+        _http_client = None
+
+
+app = FastAPI(
+    title="IberiaFibra Zero-ACW & 24h FCR Worker",
+    version="1.1.0",
+    lifespan=_lifespan,
+)
 
 
 def _get_tasks_client() -> tasks_v2.CloudTasksClient:
@@ -78,6 +104,21 @@ def _get_service_token_manager() -> OperatorTokenManager | None:
         private_key_pem=raw_priv.replace("\\n", "\n"),
     )
     return _token_manager
+
+
+def _get_cached_iam_token(audience: str) -> str:
+    """Fetch and cache a GCP OIDC identity token for Cloud Run service-to-service auth."""
+    now = time.monotonic()
+    cached = _oidc_token_cache.get(audience)
+    if cached and cached[1] > now:
+        return cached[0]
+
+    token = fetch_id_token(GoogleAuthRequest(), audience)
+    if not isinstance(token, str) or not token:
+        raise RuntimeError(f"Failed to fetch a valid GCP OIDC token for audience '{audience}'.")
+
+    _oidc_token_cache[audience] = (token, now + OIDC_CACHE_TTL_SECONDS)
+    return token
 
 
 class PubSubMessagePayload(BaseModel):
@@ -144,6 +185,24 @@ def _decode_pubsub_call_event(envelope: PubSubPushEnvelope) -> CallEndedPayload:
             status_code=400,
             detail="Pub/Sub call-ended payload failed schema validation.",
         ) from exc
+
+
+def _resolve_claim_key(event: CallEndedPayload) -> str:
+    """Return existing LSAC claim key or derive a deterministic one from session_id."""
+    if event.claim_key and event.claim_key.strip():
+        return event.claim_key.strip()
+    digest = uuid.uuid5(uuid.NAMESPACE_URL, f"iberiafibra:claim:{event.session_id}").hex[:8].upper()
+    return f"IBF-{digest}"
+
+
+def _resolve_salesforce_category(call_intent: str) -> str:
+    """Map normalized call_intent values to Salesforce Case categories."""
+    intent = call_intent.strip().lower()
+    if any(k in intent for k in ("billing", "abono", "factura", "cobro")):
+        return "BILLING_DISPUTE"
+    if any(k in intent for k in ("retention", "portab", "baja")):
+        return "RETENTION_ESCALATION"
+    return "FTTH_OUTAGE"
 
 
 def _build_zero_acw_summary(event: CallEndedPayload, claim_key: str) -> dict[str, Any]:
@@ -226,29 +285,65 @@ def _enqueue_fcr_verification_task(
         raise
 
 
-async def _query_ftth_stability_via_mcp(
-    session_id: str,
-    customer_fpe_id: str,
+def _extract_mcp_tool_json(raw_body: str) -> dict[str, Any]:
+    """Parse structured JSON output from JSON or SSE Streamable HTTP MCP frames."""
+    candidate = raw_body.strip()
+    if not candidate:
+        raise RuntimeError("Empty MCP response body.")
+
+    if "data:" in candidate:
+        data_frames = [
+            line.removeprefix("data:").strip()
+            for line in candidate.splitlines()
+            if line.startswith("data:") and line.removeprefix("data:").strip()
+        ]
+        if not data_frames:
+            raise RuntimeError(f"SSE MCP stream contained no data frames: {raw_body[:200]}")
+        candidate = data_frames[-1]
+
+    envelope = json.loads(candidate)
+    if not isinstance(envelope, dict):
+        raise RuntimeError("Unexpected non-dict MCP JSON-RPC envelope.")
+
+    if "error" in envelope:
+        raise RuntimeError(f"MCP JSON-RPC error: {envelope['error']}")
+
+    result = envelope.get("result", {})
+    if not isinstance(result, dict):
+        return {}
+
+    if result.get("isError") is True:
+        raise RuntimeError(f"MCP tool execution reported isError=True: {result}")
+
+    structured = result.get("structuredContent")
+    if isinstance(structured, dict):
+        return structured
+
+    for item in result.get("content", []):
+        if isinstance(item, dict) and isinstance(item.get("text"), str):
+            try:
+                inner = json.loads(item["text"])
+                if isinstance(inner, dict):
+                    return inner
+            except json.JSONDecodeError:
+                continue
+    return {}
+
+
+async def _invoke_mcp_tool(
+    *,
+    tool_name: str,
+    arguments: dict[str, Any],
+    identity: OperatorIdentity,
+    timeout: httpx.Timeout,
 ) -> dict[str, Any]:
-    """Query ``network-mcp`` for 24h optical stability to verify real FCR."""
+    """Execute a JSON-RPC 2.0 tool call against FastMCP with IAM + Operator JWT auth."""
     mcp_url = os.getenv("MCP_BILLING_CRM_URL", "").strip().rstrip("/")
     token_mgr = _get_service_token_manager()
     if not mcp_url or token_mgr is None:
-        return {
-            "source": "LOCAL_FALLBACK",
-            "drops_24h": 0,
-            "ont_rx_dbm": -18.5,
-            "fcr_verified": True,
-        }
+        return {"mode": "SKIPPED_NO_MCP_CONFIG"}
 
-    identity = OperatorIdentity(
-        operator_id="SYSTEM-FCR-AUDITOR",
-        role="service_system",
-        verified_customer_id=customer_fpe_id,
-        session_id=session_id,
-    )
-    assertion_jwt = token_mgr.mint_assertion(identity, ttl_seconds=120)
-
+    assertion_jwt = token_mgr.mint_assertion(identity, ttl_seconds=180)
     headers: dict[str, str] = {
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
@@ -257,7 +352,7 @@ async def _query_ftth_stability_via_mcp(
     propagate.inject(headers)
 
     if os.getenv("USE_GCP_IAM_TOKENS", "false").lower() == "true":
-        iam_token = await asyncio.to_thread(fetch_id_token, GoogleAuthRequest(), mcp_url)
+        iam_token = await asyncio.to_thread(_get_cached_iam_token, mcp_url)
         headers["Authorization"] = f"Bearer {iam_token}"
 
     rpc_payload = {
@@ -265,24 +360,64 @@ async def _query_ftth_stability_via_mcp(
         "id": str(uuid.uuid4()),
         "method": "tools/call",
         "params": {
-            "name": "check_ftth_telemetry",
-            "arguments": {"target_customer_id": customer_fpe_id},
+            "name": tool_name,
+            "arguments": arguments,
         },
     }
 
+    client = _http_client or httpx.AsyncClient()
+    close_after = _http_client is None
     try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            resp = await client.post(f"{mcp_url}/mcp", headers=headers, json=rpc_payload)
-            resp.raise_for_status()
-            parsed = _extract_mcp_tool_json(resp.text)
-            drops = int(parsed.get("drops_24h", 0))
-            rx_dbm = float(parsed.get("ont_rx_dbm", -19.0))
+        resp = await client.post(
+            f"{mcp_url}/mcp",
+            headers=headers,
+            json=rpc_payload,
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        return _extract_mcp_tool_json(resp.text)
+    finally:
+        if close_after:
+            await client.aclose()
+
+
+async def _query_ftth_stability_via_mcp(
+    session_id: str,
+    customer_fpe_id: str,
+) -> dict[str, Any]:
+    """Query ``network-mcp`` for 24h optical stability to verify real FCR."""
+    identity = OperatorIdentity(
+        operator_id="SYSTEM-FCR-AUDITOR",
+        role="service_system",
+        verified_customer_id=customer_fpe_id,
+        session_id=session_id,
+    )
+
+    try:
+        parsed = await _invoke_mcp_tool(
+            tool_name="check_ftth_telemetry",
+            arguments={"target_customer_id": customer_fpe_id},
+            identity=identity,
+            timeout=httpx.Timeout(connect=3.0, read=8.0, write=5.0, pool=3.0),
+        )
+        if parsed.get("mode") == "SKIPPED_NO_MCP_CONFIG":
             return {
-                "source": "FASTMCP_NETWORK_TELEMETRY",
-                "drops_24h": drops,
-                "ont_rx_dbm": rx_dbm,
-                "fcr_verified": drops == 0 and rx_dbm > -27.0,
+                "source": "LOCAL_FALLBACK",
+                "drops_24h": 0,
+                "ont_rx_dbm": -18.5,
+                "fcr_verified": True,
             }
+
+        raw_drops = parsed.get("drops_24h")
+        raw_rx = parsed.get("ont_rx_dbm")
+        drops = int(raw_drops) if raw_drops is not None else 0
+        rx_dbm = float(raw_rx) if raw_rx is not None else -19.0
+        return {
+            "source": "FASTMCP_NETWORK_TELEMETRY",
+            "drops_24h": drops,
+            "ont_rx_dbm": rx_dbm,
+            "fcr_verified": drops == 0 and rx_dbm > -27.0,
+        }
     except Exception as exc:
         logger.warning(
             "Unable to reach FastMCP during +24h FCR audit for session '%s' (%s); "
@@ -298,165 +433,39 @@ async def _query_ftth_stability_via_mcp(
         }
 
 
-async def _create_zero_acw_salesforce_case(
-    event: CallEndedPayload,
-    summary: dict[str, Any],
-) -> dict[str, Any]:
-    """Ensure every substantive call creates a Case in Salesforce via crm-bridge-mcp."""
-    mcp_url = os.getenv("MCP_BILLING_CRM_URL", "").strip().rstrip("/")
-    token_mgr = _get_service_token_manager()
-    if not mcp_url or token_mgr is None:
-        return {"mode": "SKIPPED_NO_MCP_CONFIG"}
-
-    identity = OperatorIdentity(
-        operator_id=event.operator_id,
-        role="service_system",
-        verified_customer_id=event.customer_id,
-        session_id=event.session_id,
-    )
-    assertion_jwt = token_mgr.mint_assertion(identity, ttl_seconds=120)
-    headers: dict[str, str] = {
-        "Content-Type": "application/json",
-        "Accept": "application/json, text/event-stream",
-        "X-Operator-Assertion": assertion_jwt,
-    }
-    propagate.inject(headers)
-
-    if os.getenv("USE_GCP_IAM_TOKENS", "false").lower() == "true":
-        iam_token = await asyncio.to_thread(fetch_id_token, GoogleAuthRequest(), mcp_url)
-        headers["Authorization"] = f"Bearer {iam_token}"
-
-    intent_lower = event.call_intent.lower()
-    category = (
-        "BILLING_DISPUTE"
-        if "billing" in intent_lower or "abono" in intent_lower
-        else "RETENTION_ESCALATION"
-        if "retention" in intent_lower or "portab" in intent_lower
-        else "FTTH_OUTAGE"
-    )
-    excerpt = " | ".join(summary.get("transcript_excerpt", [])) or "Cierre automático Zero-ACW."
-
-    rpc_payload = {
-        "jsonrpc": "2.0",
-        "id": str(uuid.uuid4()),
-        "method": "tools/call",
-        "params": {
-            "name": "escalate_case_to_salesforce",
-            "arguments": {
-                "subject": f"Zero-ACW {category} · Sesión {event.session_id[:8]}",
-                "summary": excerpt[:1800],
-                "category": category,
-            },
-        },
-    }
-
-    try:
-        async with httpx.AsyncClient(timeout=12.0) as client:
-            resp = await client.post(f"{mcp_url}/mcp", headers=headers, json=rpc_payload)
-            resp.raise_for_status()
-            return _extract_mcp_tool_json(resp.text)
-    except Exception as exc:
-        logger.warning(
-            "Zero-ACW Salesforce case creation failed for session '%s' (%s).",
-            event.session_id,
-            type(exc).__name__,
-        )
-        return {"mode": f"ERROR:{type(exc).__name__}"}
-
-
-def _extract_mcp_tool_json(raw_body: str) -> dict[str, Any]:
-    """Parse structured JSON output from either plain JSON or SSE Streamable HTTP MCP frames."""
-    candidate = raw_body.strip()
-    if "data:" in candidate:
-        for line in candidate.splitlines():
-            if line.startswith("data:"):
-                candidate = line.removeprefix("data:").strip()
-                break
-
-    envelope = json.loads(candidate)
-    if not isinstance(envelope, dict):
-        return {}
-    result = envelope.get("result", {})
-    if not isinstance(result, dict):
-        return {}
-    structured = result.get("structuredContent")
-    if isinstance(structured, dict):
-        return structured
-    for item in result.get("content", []):
-        if isinstance(item, dict) and isinstance(item.get("text"), str):
-            try:
-                inner = json.loads(item["text"])
-                if isinstance(inner, dict):
-                    return inner
-            except json.JSONDecodeError:
-                continue
-    return {}
-
-
-async def _create_salesforce_case_zero_acw(
+async def _create_salesforce_case_via_mcp(
     event: CallEndedPayload,
     claim_key: str,
     summary: dict[str, Any],
 ) -> dict[str, Any]:
-    """Ensure a Salesforce Case exists upon Zero-ACW call closure via crm-bridge-mcp."""
-    mcp_url = os.getenv("MCP_BILLING_CRM_URL", "").strip().rstrip("/")
-    token_mgr = _get_service_token_manager()
-    if not mcp_url or token_mgr is None:
-        return {"mode": "SKIPPED_NO_MCP_CONFIG"}
-
-    category_map: dict[str, str] = {
-        "outage_complaint": "FTTH_OUTAGE",
-        "billing_dispute": "BILLING_DISPUTE",
-        "portability_retention": "RETENTION_ESCALATION",
-    }
-    category = category_map.get(event.call_intent, "FTTH_OUTAGE")
-    excerpt = " | ".join(summary.get("transcript_excerpt", [])) or "Cierre automático Zero-ACW"
-
+    """Invoke ``escalate_case_to_salesforce`` on FastMCP with a 40s read budget."""
     identity = OperatorIdentity(
         operator_id=event.operator_id or "SYSTEM-ZERO-ACW",
         role="service_system",
         verified_customer_id=event.customer_id,
         session_id=event.session_id,
     )
-    assertion_jwt = token_mgr.mint_assertion(identity, ttl_seconds=120)
+    sf_category = _resolve_salesforce_category(event.call_intent)
+    excerpt = " | ".join(summary.get("transcript_excerpt", [])) or "Cierre automático Zero-ACW."
 
-    headers: dict[str, str] = {
-        "Content-Type": "application/json",
-        "Accept": "application/json, text/event-stream",
-        "X-Operator-Assertion": assertion_jwt,
-    }
-    propagate.inject(headers)
-
-    if os.getenv("USE_GCP_IAM_TOKENS", "false").lower() == "true":
-        iam_token = await asyncio.to_thread(fetch_id_token, GoogleAuthRequest(), mcp_url)
-        headers["Authorization"] = f"Bearer {iam_token}"
-
-    rpc_payload = {
-        "jsonrpc": "2.0",
-        "id": str(uuid.uuid4()),
-        "method": "tools/call",
-        "params": {
-            "name": "escalate_case_to_salesforce",
-            "arguments": {
-                "subject": f"Incidencia Telco {category} ({claim_key})",
-                "summary": excerpt[:1800],
-                "category": category,
-            },
+    parsed = await _invoke_mcp_tool(
+        tool_name="escalate_case_to_salesforce",
+        arguments={
+            "subject": f"Atención Telco ({event.call_intent}) - Sesión {event.session_id[:8]}",
+            "summary": excerpt[:1800],
+            "category": sf_category,
         },
-    }
+        identity=identity,
+        timeout=httpx.Timeout(connect=4.0, read=40.0, write=5.0, pool=4.0),
+    )
 
-    try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.post(f"{mcp_url}/mcp", headers=headers, json=rpc_payload)
-            resp.raise_for_status()
-            return _extract_mcp_tool_json(resp.text)
-    except Exception as exc:
-        logger.warning(
-            "Zero-ACW Salesforce escalation failed for session '%s' (%s).",
-            event.session_id,
-            type(exc).__name__,
-        )
-        return {"mode": "ERROR", "detail": type(exc).__name__}
+    if parsed.get("mode") == "SKIPPED_NO_MCP_CONFIG":
+        return {"mode": "SKIPPED_NO_MCP_CONFIG", "claim_key": claim_key}
+
+    if not parsed or str(parsed.get("mode", "")).startswith("ERROR"):
+        raise RuntimeError(f"CRM escalation returned non-success payload: {parsed}")
+
+    return parsed
 
 
 @app.get("/healthz")
@@ -476,10 +485,10 @@ async def healthz() -> dict[str, Any]:
 
 @app.post("/pubsub/call-ended")
 async def handle_call_ended(envelope: PubSubPushEnvelope, request: Request) -> dict[str, Any]:
-    """Process a Pub/Sub call-ended push event and schedule +24h FCR verification."""
+    """Process a Pub/Sub call-ended push event, create Salesforce Case, and schedule +24h FCR."""
     parent_ctx = propagate.extract(dict(request.headers))
     call_event = _decode_pubsub_call_event(envelope)
-    claim_key = call_event.claim_key or f"IBF-{uuid.uuid4().hex[:8].upper()}"
+    claim_key = _resolve_claim_key(call_event)
 
     with tracer.start_as_current_span("worker.pubsub.call_ended", context=parent_ctx) as span:
         trace_carrier: dict[str, str] = {}
@@ -487,15 +496,27 @@ async def handle_call_ended(envelope: PubSubPushEnvelope, request: Request) -> d
         active_traceparent = trace_carrier.get("traceparent", "")
 
         summary = _build_zero_acw_summary(call_event, claim_key)
-        crm_result: dict[str, Any] = {"mode": "ALREADY_CREATED_IN_CALL", "claim_key": claim_key}
-        if not call_event.claim_key and call_event.redacted_transcript:
-            crm_result = await _create_zero_acw_salesforce_case(call_event, summary)
-            if isinstance(crm_result.get("claim_key"), str):
-                claim_key = crm_result["claim_key"]
+
+        try:
+            crm_result = await _create_salesforce_case_via_mcp(call_event, claim_key, summary)
+        except Exception as exc:
+            logger.error(
+                "Zero-ACW Salesforce case creation failed for session '%s' (%s: %s).",
+                call_event.session_id,
+                type(exc).__name__,
+                str(exc)[:200],
+            )
+            raise HTTPException(
+                status_code=503,
+                detail=f"Transient CRM escalation failure ({type(exc).__name__}); retry scheduled.",
+            ) from exc
+
         logger.info(
-            "Zero-ACW CRM sync for session '%s': mode=%s",
+            "Zero-ACW Salesforce case persisted for session '%s' | mode=%s | claim_key=%s | case_id=%s",
             call_event.session_id,
-            crm_result.get("mode", "UNKNOWN"),
+            crm_result.get("mode"),
+            crm_result.get("claim_key", claim_key),
+            crm_result.get("case_id", "agentforce"),
         )
 
         task_payload = VerifyFcrTaskPayload(
@@ -515,6 +536,7 @@ async def handle_call_ended(envelope: PubSubPushEnvelope, request: Request) -> d
         span.set_attributes(
             {
                 "copilot.claim_key": claim_key,
+                "copilot.crm_mode": str(crm_result.get("mode", "UNKNOWN")),
                 "copilot.art50_disclosed": call_event.art50_disclosed,
                 "copilot.fcr_task_scheduled": scheduled,
             }
@@ -525,6 +547,7 @@ async def handle_call_ended(envelope: PubSubPushEnvelope, request: Request) -> d
             "session_id": call_event.session_id,
             "customer_id": call_event.customer_id,
             "claim_key": claim_key,
+            "crm_result": crm_result,
             "fcr_task_scheduled": scheduled,
             "fcr_task_ref": task_ref,
             "summary": summary,
@@ -542,6 +565,13 @@ async def verify_fcr_24h(payload: VerifyFcrTaskPayload, request: Request) -> dic
             customer_fpe_id=payload.customer_id,
         )
         fcr_verified = bool(telemetry_audit.get("fcr_verified", True))
+
+        logger.info(
+            "24h FCR audit completed for session '%s' | claim_key=%s | fcr_verified=%s | gdpr_purged=True",
+            payload.session_id,
+            payload.claim_key,
+            fcr_verified,
+        )
 
         span.set_attributes(
             {
