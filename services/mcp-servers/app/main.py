@@ -399,17 +399,10 @@ async def escalate_case_to_salesforce(
 
         sf_my_domain = settings.sf_my_domain.strip().removeprefix("https://").rstrip("/")
         sf_agent_id = settings.sf_agent_id.strip()
-        sf_client_id = settings.sf_client_id.strip()
-        sf_client_secret = settings.sf_client_secret.strip()
+        sf_client_id = settings.sf_client_id.strip().strip('"').strip("'")
+        sf_client_secret = settings.sf_client_secret.strip().strip('"').strip("'")
 
         if not settings.salesforce_configured:
-            logger.warning(
-                "Salesforce credentials incomplete (domain=%s, client_id=%s, client_secret=%s); "
-                "using LOCAL_SANDBOX_SIMULATION.",
-                bool(sf_my_domain),
-                bool(sf_client_id),
-                bool(sf_client_secret),
-            )
             span.set_attribute("crm.mode", "LOCAL_SANDBOX_SIMULATION")
             return {
                 "mode": "LOCAL_SANDBOX_SIMULATION",
@@ -418,28 +411,40 @@ async def escalate_case_to_salesforce(
             }
 
         client = _get_http_client()
-        token_resp = await client.post(
-            f"https://{sf_my_domain}/services/oauth2/token",
-            data={
-                "grant_type": "client_credentials",
-                "client_id": sf_client_id,
-                "client_secret": sf_client_secret,
-            },
-        )
-        if token_resp.status_code >= 400:
-            logger.error(
-                "Salesforce OAuth2 token error (%s): %s",
-                token_resp.status_code,
-                token_resp.text[:500],
+        try:
+            token_resp = await client.post(
+                f"https://{sf_my_domain}/services/oauth2/token",
+                data={
+                    "grant_type": "client_credentials",
+                    "client_id": sf_client_id,
+                    "client_secret": sf_client_secret,
+                },
             )
-        token_resp.raise_for_status()
-        sf_token = str(token_resp.json()["access_token"])
+            if token_resp.status_code >= 400:
+                logger.error(
+                    "Salesforce OAuth2 token error (%s): %s",
+                    token_resp.status_code,
+                    token_resp.text[:300],
+                )
+            token_resp.raise_for_status()
+            sf_token = str(token_resp.json()["access_token"])
+        except (httpx.HTTPError, KeyError, ValueError) as exc:
+            span.set_attribute("crm.mode", "DEGRADED_OFFLINE_CLAIM_KEY")
+            return {
+                "mode": "DEGRADED_OFFLINE_CLAIM_KEY",
+                "claim_key": claim_key,
+                "customer_ref": identity.verified_customer_id,
+                "warning": (
+                    f"Salesforce OAuth2 no disponible ({type(exc).__name__}); "
+                    "clave Ley 10/2025 emitida localmente."
+                ),
+            }
+
         sf_headers = {
             "Authorization": f"Bearer {sf_token}",
             "Content-Type": "application/json",
         }
 
-        agentforce_note = ""
         if sf_agent_id:
             session_id: str | None = None
             try:
@@ -470,14 +475,13 @@ async def escalate_case_to_salesforce(
                         },
                     )
                     if msg_resp.status_code == 200:
-                        agentforce_note = _extract_agentforce_reply(msg_resp.json())
-                        if "500" in agentforce_note and len(agentforce_note) >= 15:
-                            span.set_attribute("crm.mode", "AGENTFORCE_AGENT_API")
-                            return {
-                                "mode": "AGENTFORCE_AGENT_API",
-                                "claim_key": claim_key,
-                                "result": agentforce_note,
-                            }
+                        reply = _extract_agentforce_reply(msg_resp.json())
+                        span.set_attribute("crm.mode", "AGENTFORCE_AGENT_API")
+                        return {
+                            "mode": "AGENTFORCE_AGENT_API",
+                            "claim_key": claim_key,
+                            "result": reply,
+                        }
             except (httpx.HTTPError, KeyError, ValueError) as exc:
                 logger.warning(
                     "Salesforce Agent API v1 unavailable (%s); "
@@ -497,25 +501,33 @@ async def escalate_case_to_salesforce(
                             type(cleanup_exc).__name__,
                         )
 
-        # Deterministic REST fallback when Developer Edition hits its 150 LLM generations/hour quota
-        rest_resp = await client.post(
-            f"https://{sf_my_domain}/services/data/{SALESFORCE_API_VERSION}/sobjects/Case",
-            headers=sf_headers,
-            json={
-                "Subject": f"[{claim_key}] {safe_subject}"[:255],
-                "Description": f"[{identity.verified_customer_id}] {safe_summary}",
-                "Origin": "Phone",
-                "Priority": "High" if category == "RETENTION_ESCALATION" else "Medium",
-                "Type": category,
-            },
-        )
-        rest_resp.raise_for_status()
-        span.set_attribute("crm.mode", "SALESFORCE_REST_FALLBACK")
-        return {
-            "mode": "SALESFORCE_REST_FALLBACK",
-            "claim_key": claim_key,
-            "case_id": str(rest_resp.json()["id"]),
-        }
+        try:
+            rest_resp = await client.post(
+                f"https://{sf_my_domain}/services/data/{SALESFORCE_API_VERSION}/sobjects/Case",
+                headers=sf_headers,
+                json={
+                    "Subject": f"[{claim_key}] {safe_subject}"[:255],
+                    "Description": f"[{identity.verified_customer_id}] {safe_summary}",
+                    "Origin": "Phone",
+                    "Priority": "High" if category == "RETENTION_ESCALATION" else "Medium",
+                    "Type": category,
+                },
+            )
+            rest_resp.raise_for_status()
+            span.set_attribute("crm.mode", "SALESFORCE_REST_FALLBACK")
+            return {
+                "mode": "SALESFORCE_REST_FALLBACK",
+                "claim_key": claim_key,
+                "case_id": str(rest_resp.json()["id"]),
+            }
+        except (httpx.HTTPError, KeyError, ValueError) as exc:
+            logger.error("Salesforce REST Case creation failed (%s).", type(exc).__name__)
+            span.set_attribute("crm.mode", "DEGRADED_OFFLINE_CLAIM_KEY")
+            return {
+                "mode": "DEGRADED_OFFLINE_CLAIM_KEY",
+                "claim_key": claim_key,
+                "customer_ref": identity.verified_customer_id,
+            }
 
 
 def main() -> None:

@@ -14,6 +14,7 @@ Note:
 """
 
 import datetime as dt
+import functools
 import json
 import logging
 import os
@@ -54,8 +55,48 @@ _EUR_AMOUNT_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"\b(\d+(?:[.,]\d{1,2})?)\s*(?:eur|euros?|€)\b",
     re.IGNORECASE,
 )
+_CONTEXTUAL_CREDIT_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:abono|cr[eé]dito|compensaci[oó]n|devoluci[oó]n|credit|refund)\s+(?:de\s+)?(\d+(?:[.,]\d{1,2})?)\b",
+    re.IGNORECASE,
+)
+
+_BILLING_KEYWORDS: Final[tuple[str, ...]] = (
+    "credit",
+    "refund",
+    "billing",
+    "invoice",
+    "abono",
+    "factura",
+    "cobro",
+    "recibo",
+)
+_RETENTION_KEYWORDS: Final[tuple[str, ...]] = (
+    "retention",
+    "portability",
+    "cancel",
+    "portabilidad",
+    "portar",
+    "baja",
+    "retencion",
+    "retención",
+    "tarifa",
+    "caro",
+    "descuento",
+    "permanencia",
+    "otro operador",
+)
 
 tracer = init_grafana_otel("iberiafibra-specialist-langgraph")
+
+
+@functools.lru_cache(maxsize=1)
+def _get_optional_token_manager() -> OperatorTokenManager | None:
+    """Lazily initialize and cache the JWT verifier if a public key is configured."""
+    raw_pem = os.getenv("OPERATOR_JWT_PUBLIC_KEY", "").strip()
+    if not raw_pem:
+        return None
+    normalized_pem = raw_pem.replace("\\n", "\n")
+    return OperatorTokenManager(public_key_pem=normalized_pem)
 
 
 class DiagnosticState(TypedDict):
@@ -97,30 +138,31 @@ def _arbitrate_billing_node(state: DiagnosticState) -> dict[str, Any]:
     with tracer.start_as_current_span("langgraph.arbitrate_billing") as span:
         amount = round(state["proposed_credit_eur"], 2)
         role = state["operator_role"]
+        exceeds_cap = amount > TIER1_MAX_CREDIT_EUR
         span.set_attributes(
             {
                 "specialist.domain": "BILLING",
                 "specialist.operator_role": role,
-                "specialist.exceeds_tier1_cap": amount > TIER1_MAX_CREDIT_EUR,
+                "specialist.exceeds_tier1_cap": exceeds_cap,
             }
         )
 
-        if amount > TIER1_MAX_CREDIT_EUR and role != "supervisor":
+        if exceeds_cap and role != "supervisor":
             return {
                 "status": "TASK_STATE_INPUT_REQUIRED",
                 "recommendation": (
-                    f"El abono de cortesía solicitado ({amount:.2f} EUR) supera el límite de "
-                    f"autorización del operador Tier-1 ({TIER1_MAX_CREDIT_EUR:.2f} EUR). Tarea "
-                    "pausada en revisión HITL a la espera de aprobación explícita de un Supervisor."
+                    f"El abono solicitado de {amount:.2f} EUR supera el límite autorizado para "
+                    f"Operador Tier-1 ({TIER1_MAX_CREDIT_EUR:.2f} EUR). Tarea pausada en HITL "
+                    "a la espera de aprobación explícita de un Supervisor."
                 ),
             }
 
-        if amount > TIER1_MAX_CREDIT_EUR and role == "supervisor":
+        if exceeds_cap and role == "supervisor":
             return {
                 "status": "TASK_STATE_COMPLETED",
                 "recommendation": (
                     f"Aprobación HITL de Supervisor verificada para el abono de {amount:.2f} EUR. "
-                    "Autorizado para ejecutar el ajuste en factura y registrar la clave en CRM."
+                    "Autorizado para ejecutar el ajuste en facturación y registrar la clave en CRM."
                 ),
             }
 
@@ -225,6 +267,44 @@ class A2ASendMessageRequest(BaseModel):
     message: A2AMessage
 
 
+def _require_a2a_version(a2a_version: str | None) -> None:
+    """Validate mandatory A2A protocol version header."""
+    if a2a_version != A2A_PROTOCOL_VERSION:
+        raise HTTPException(
+            status_code=400,
+            detail="Missing or unsupported A2A-Version header; expected '1.0'.",
+        )
+
+
+def _build_a2a_task_response(
+    *,
+    task_id: str,
+    context_id: str,
+    state: str,
+    recommendation: str,
+    include_timestamp: bool = True,
+) -> dict[str, Any]:
+    """Format a canonical A2A v1.0 Task envelope."""
+    status_payload: dict[str, Any] = {
+        "state": state,
+        "message": {
+            "messageId": str(uuid.uuid4()),
+            "role": "ROLE_AGENT",
+            "parts": [{"text": recommendation}],
+        },
+    }
+    if include_timestamp:
+        status_payload["timestamp"] = dt.datetime.now(dt.UTC).isoformat()
+
+    return {
+        "task": {
+            "id": task_id,
+            "contextId": context_id,
+            "status": status_payload,
+        }
+    }
+
+
 def _infer_category(
     explicit_category: Any,
     text_prompt: str,
@@ -237,29 +317,9 @@ def _infer_category(
             return upper  # type: ignore[return-value]
 
     lowered = text_prompt.lower()
-    if any(
-        kw in lowered
-        for kw in ("credit", "refund", "billing", "invoice", "abono", "factura", "cobro", "recibo")
-    ):
+    if any(kw in lowered for kw in _BILLING_KEYWORDS):
         return "BILLING"
-    if any(
-        kw in lowered
-        for kw in (
-            "retention",
-            "portability",
-            "cancel",
-            "portabilidad",
-            "portar",
-            "baja",
-            "retencion",
-            "retención",
-            "tarifa",
-            "caro",
-            "descuento",
-            "permanencia",
-            "otro operador",
-        )
-    ):
+    if any(kw in lowered for kw in _RETENTION_KEYWORDS):
         return "RETENTION"
     if fallback_category is not None:
         return fallback_category
@@ -280,12 +340,14 @@ def _infer_credit_amount(
         except ValueError:
             pass
 
-    match = _EUR_AMOUNT_PATTERN.search(text_prompt)
-    if match:
-        return max(0.0, float(match.group(1).replace(",", ".")))
+    currency_match = _EUR_AMOUNT_PATTERN.search(text_prompt)
+    if currency_match:
+        return max(0.0, float(currency_match.group(1).replace(",", ".")))
 
-    if "25" in text_prompt:
-        return 25.0
+    contextual_match = _CONTEXTUAL_CREDIT_PATTERN.search(text_prompt)
+    if contextual_match:
+        return max(0.0, float(contextual_match.group(1).replace(",", ".")))
+
     return prior_amount
 
 
@@ -371,13 +433,10 @@ async def send_message(
     payload: A2ASendMessageRequest,
     request: Request,
     a2a_version: str | None = Header(default=None, alias="A2A-Version"),
+    x_operator_assertion: str | None = Header(default=None, alias="X-Operator-Assertion"),
 ) -> dict[str, Any]:
     """Execute or resume a stateful specialist task under A2A v1.0 HTTP+JSON."""
-    if a2a_version != A2A_PROTOCOL_VERSION:
-        raise HTTPException(
-            status_code=400,
-            detail="Missing or unsupported A2A-Version header; expected '1.0'.",
-        )
+    _require_a2a_version(a2a_version)
 
     parent_ctx = extract_trace_context(request.headers)
     msg = payload.message
@@ -386,7 +445,7 @@ async def send_message(
 
     # Hydrate any existing checkpointed state on the same thread (e.g., HITL supervisor approval).
     prior_values: dict[str, Any] = {}
-    snapshot = diagnostic_graph.get_state(config)
+    snapshot = await diagnostic_graph.aget_state(config)
     if snapshot and isinstance(snapshot.values, dict):
         prior_values = snapshot.values
 
@@ -408,39 +467,38 @@ async def send_message(
         safe_text,
         fallback_category=prior_values.get("issue_category"),
     )
+    prior_credit = (
+        float(prior_values.get("proposed_credit_eur", 0.0)) if category == "BILLING" else 0.0
+    )
     proposed_credit = _infer_credit_amount(
         structured_data.get("proposed_credit_eur"),
         safe_text,
-        prior_amount=float(prior_values.get("proposed_credit_eur", 0.0)),
+        prior_amount=prior_credit,
     )
-    verified_identity = None
-    assertion_header = request.headers.get("x-operator-assertion", "").strip()
-    pub_pem = os.getenv("OPERATOR_JWT_PUBLIC_KEY", "").strip()
-    if assertion_header and pub_pem:
-        try:
-            verified_identity = OperatorTokenManager(public_key_pem=pub_pem).verify_assertion(
-                assertion_header
-            )
-        except TokenVerificationError as exc:
-            logger.warning("Invalid X-Operator-Assertion on A2A endpoint: %s", exc)
 
-    operator_role = (
-        verified_identity.role
-        if verified_identity is not None
-        else str(
-            structured_data.get("operator_role")
-            or prior_values.get("operator_role")
-            or "tier1_operator"
-        )
+    verified_role_from_jwt: str | None = None
+    verified_customer_from_jwt: str | None = None
+    assertion_token = (x_operator_assertion or "").strip()
+    token_mgr = _get_optional_token_manager()
+    if assertion_token and token_mgr is not None:
+        try:
+            verified_identity = token_mgr.verify_assertion(assertion_token)
+            verified_role_from_jwt = verified_identity.role
+            verified_customer_from_jwt = verified_identity.verified_customer_id
+        except TokenVerificationError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    operator_role = str(
+        verified_role_from_jwt
+        or structured_data.get("operator_role")
+        or prior_values.get("operator_role")
+        or "tier1_operator"
     )
-    customer_id = (
-        verified_identity.verified_customer_id
-        if verified_identity is not None
-        else str(
-            structured_data.get("customer_id")
-            or prior_values.get("customer_id")
-            or "SESSION_VERIFIED"
-        )
+    customer_id = str(
+        verified_customer_from_jwt
+        or structured_data.get("customer_id")
+        or prior_values.get("customer_id")
+        or "SESSION_VERIFIED"
     )
 
     with tracer.start_as_current_span("a2a.v1.SendMessage", context=parent_ctx) as span:
@@ -450,6 +508,7 @@ async def send_message(
                 "a2a.task_id": task_id,
                 "a2a.context_id": context_id,
                 "specialist.category": category,
+                "operator.role": operator_role,
             }
         )
         initial_state: DiagnosticState = {
@@ -462,24 +521,16 @@ async def send_message(
             "status": "TASK_STATE_WORKING",
             "recommendation": "",
         }
-        result: dict[str, Any] = diagnostic_graph.invoke(initial_state, config=config)
+        result: dict[str, Any] = await diagnostic_graph.ainvoke(initial_state, config=config)
+        span.set_attribute("a2a.task_state", result["status"])
 
-    now_iso = dt.datetime.now(dt.UTC).isoformat()
-    return {
-        "task": {
-            "id": task_id,
-            "contextId": context_id,
-            "status": {
-                "state": result["status"],
-                "timestamp": now_iso,
-                "message": {
-                    "messageId": str(uuid.uuid4()),
-                    "role": "ROLE_AGENT",
-                    "parts": [{"text": result["recommendation"]}],
-                },
-            },
-        }
-    }
+    return _build_a2a_task_response(
+        task_id=task_id,
+        context_id=context_id,
+        state=result["status"],
+        recommendation=result["recommendation"],
+        include_timestamp=True,
+    )
 
 
 @app.get("/a2a/v1/threads/{context_id}")
@@ -488,27 +539,17 @@ async def get_thread_state(
     a2a_version: str | None = Header(default=None, alias="A2A-Version"),
 ) -> dict[str, Any]:
     """Inspect the latest checkpointed A2A task state for a given ``contextId``."""
-    if a2a_version != A2A_PROTOCOL_VERSION:
-        raise HTTPException(
-            status_code=400,
-            detail="Missing or unsupported A2A-Version header; expected '1.0'.",
-        )
+    _require_a2a_version(a2a_version)
 
-    snapshot = diagnostic_graph.get_state({"configurable": {"thread_id": context_id}})
+    snapshot = await diagnostic_graph.aget_state({"configurable": {"thread_id": context_id}})
     if not snapshot or not snapshot.values:
         raise HTTPException(status_code=404, detail="No checkpointed task found for contextId.")
 
     values: dict[str, Any] = snapshot.values
-    return {
-        "task": {
-            "id": values.get("task_id"),
-            "contextId": context_id,
-            "status": {
-                "state": values.get("status", "TASK_STATE_WORKING"),
-                "message": {
-                    "role": "ROLE_AGENT",
-                    "parts": [{"text": values.get("recommendation", "")}],
-                },
-            },
-        }
-    }
+    return _build_a2a_task_response(
+        task_id=str(values.get("task_id") or ""),
+        context_id=context_id,
+        state=str(values.get("status", "TASK_STATE_WORKING")),
+        recommendation=str(values.get("recommendation", "")),
+        include_timestamp=False,
+    )

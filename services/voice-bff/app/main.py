@@ -153,6 +153,7 @@ class CallSessionState:
         self.latest_call_intent: str = "general_inquiry"
         self.acw_published: bool = False
         self.degraded_audio_notified: bool = False
+        self.subscriber_context: dict[str, Any] = {}
 
 
 def _sync_publish_pubsub(payload_bytes: bytes) -> None:
@@ -221,6 +222,7 @@ async def _query_adk_copilot(state: CallSessionState, text_turn: str) -> dict[st
                 "operator_assertion_jwt": state.assertion_jwt,
                 "operator_role": state.identity.role,
                 "utterance": text_turn,
+                "subscriber_context": state.subscriber_context,
             },
         )
         resp.raise_for_status()
@@ -323,6 +325,8 @@ async def operator_voice_ws(websocket: WebSocket, session_id: str) -> None:
             if event.get("type") == "reconnect_live" and client is not None:
                 return
             await _process_operator_event(websocket, state, event, live_session=None)
+            if state.mode == "TACTICAL_DELEGATION" and client is not None:
+                return
 
     try:
         if client is None:
@@ -338,6 +342,18 @@ async def operator_voice_ws(websocket: WebSocket, session_id: str) -> None:
 
         reconnect_attempts = 0
         while True:
+            if state.mode == "SHADOW_COPILOT" and reconnect_attempts > 0:
+                await websocket.send_json(
+                    {
+                        "type": "voice_status",
+                        "status": "CONNECTED",
+                        "model": f"{live_model} (standby)",
+                    }
+                )
+                await handle_upstream_only()
+                reconnect_attempts = 0
+                continue
+
             config = _build_live_config(state.resumption_handle)
             try:
                 async with client.aio.live.connect(model=live_model, config=config) as live_session:
@@ -554,6 +570,12 @@ async def _process_operator_event(
             audio=types.Blob(data=raw_pcm, mime_type="audio/pcm;rate=16000")
         )
 
+    elif evt_type == "set_subscriber_context":
+        raw_ctx = event.get("context")
+        if isinstance(raw_ctx, dict):
+            state.subscriber_context = raw_ctx
+        return
+
     elif evt_type == "transcript_turn":
         speaker = str(event.get("speaker", "customer"))
         text_turn = str(event.get("text", "")).strip()
@@ -575,14 +597,8 @@ async def _process_operator_event(
             )
             return
 
-        state.transcript_window.append(f"{speaker}: {text_turn}")
-        lowered_turn = text_turn.lower()
-        if any(k in lowered_turn for k in ("fibra", "ont", "los", "corta", "avería", "averia")):
-            state.latest_call_intent = "outage_complaint"
-        elif any(k in lowered_turn for k in ("abono", "factura", "cobro", "recibo")):
-            state.latest_call_intent = "billing_dispute"
-        elif any(k in lowered_turn for k in ("portar", "portabilidad", "baja")):
-            state.latest_call_intent = "portability_retention"
+        candidate_turn = f"{speaker}: {text_turn}"
+        candidate_window = [*state.transcript_window[-3:], candidate_turn]
 
         with tracer.start_as_current_span("bff.transcript_turn") as span:
             span.set_attributes(
@@ -591,7 +607,7 @@ async def _process_operator_event(
                     "copilot.speaker": speaker,
                 }
             )
-            guard = await armor.ascreen_text("\n".join(state.transcript_window[-4:]))
+            guard = await armor.ascreen_text("\n".join(candidate_window))
             if not guard.allowed:
                 span.set_attribute("copilot.guardrail_blocked", guard.reason)
                 await websocket.send_json(
@@ -602,6 +618,15 @@ async def _process_operator_event(
                     }
                 )
                 return
+
+            state.transcript_window.append(candidate_turn)
+            lowered = text_turn.lower()
+            if any(k in lowered for k in ("abono", "factura", "devol", "cobro", "euro")):
+                state.latest_call_intent = "billing_dispute"
+            elif any(k in lowered for k in ("portab", "baja", "operador", "permanencia")):
+                state.latest_call_intent = "portability_retention"
+            elif any(k in lowered for k in ("fibra", "los", "ont", "corte", "router", "internet")):
+                state.latest_call_intent = "ftth_outage"
 
             if state.mode == "TACTICAL_DELEGATION" and live_session is not None:
                 await live_session.send_client_content(

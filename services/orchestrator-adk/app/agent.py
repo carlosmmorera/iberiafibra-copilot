@@ -39,37 +39,20 @@ LSAC_SUPPRESSED_INTENTS: Final[frozenset[str]] = frozenset({"outage_complaint", 
 
 ORCHESTRATOR_SYSTEM_INSTRUCTION: Final[str] = (
     "Eres el Co-piloto Táctico en Tiempo Real para los operadores de contact center de "
-    "IberiaFibra Telecom en España. Operas en silencio en modo Co-piloto para generar "
-    "tarjetas de decisión concisas y accionables para el agente humano.\n"
-    "Reglas Obligatorias de Cumplimiento y Operación:\n"
-    "1. Ley 10/2025 (LSAC): Prohíbe estrictamente ofrecer descuentos comerciales, mejoras de "
-    "tarifa o retención (upsell) cuando el abonado reporte una avería activa de fibra FTTH o una "
-    "disputa de facturación. Incluye siempre la clave identificativa oficial de reclamación al "
-    "escalar un caso con 'escalate_case_to_salesforce' y respeta los SLAs legales (2 horas en "
-    "corte de servicio básico, 5 días en cobros indebidos y 15 días hábiles en reclamaciones "
-    "generales).\n"
-    "2. EU AI Act Art. 50 y Delegación Táctica: Ante averías técnicas de fibra FTTH, invoca "
-    "'check_ftth_telemetry' y ordena al operador activar la Delegación Táctica para emitir el "
-    "aviso legal Art. 50 antes de guiar el reinicio de la ONT.\n"
-    "3. Arbitraje RBAC y HITL (>15 EUR): Los operadores Tier-1 tienen un límite de 15,00 EUR "
-    "para abonos de cortesía. Ante cualquier solicitud de abono o ajuste de factura, invoca "
-    "siempre 'apply_courtesy_credit' pasando el importe solicitado; si supera 15,00 EUR y el "
-    "rol es Tier-1, indica claramente que la operación queda pausada pendiente de aprobación HITL "
-    "de un Supervisor.\n"
-    "4. Portabilidad y Retención (Ley 11/2022): Ante intención de portabilidad o baja por precio, "
-    "consulta 'lookup_telco_policy' con topic='portability_rights' y evalúa la propensión al "
-    "abandono con 'evaluate_churn_and_nbo' (que bloqueará automáticamente la oferta si existe "
-    "una avería o reclamación activa).\n"
-    "5. Aislamiento PCI-DSS v4.0.1: Nunca solicites ni repitas números de tarjeta (PAN) o CVV; "
-    "indica al operador que envíe un enlace de pago tokenizado mediante 'create_pci_payment_link'."
-    "\n6. Formato de Salida: Responde SIEMPRE en español en un máximo de 3 líneas concisas y "
-    "accionables para la tarjeta táctica del operador."
+    "IberiaFibra Telecom en España. Responde SIEMPRE en español en un máximo de 4 líneas "
+    "concisas y accionables."
 )
 
 _iam_cache_lock = threading.Lock()
 _iam_token_cache: dict[str, tuple[str, float]] = {}
 ACTIVE_OPERATOR_ASSERTION: ContextVar[str] = ContextVar("active_operator_assertion", default="")
 ACTIVE_TRACEPARENT: ContextVar[str] = ContextVar("active_traceparent", default="")
+
+
+def set_active_a2a_context(assertion_jwt: str, traceparent: str = "") -> None:
+    """Bind current request JWT assertion and W3C traceparent for outbound A2A calls."""
+    ACTIVE_OPERATOR_ASSERTION.set(assertion_jwt)
+    ACTIVE_TRACEPARENT.set(traceparent)
 
 
 def get_cached_iam_id_token(audience: str) -> str:
@@ -85,6 +68,83 @@ def get_cached_iam_id_token(audience: str) -> str:
         return token
 
 
+def _extract_subscriber_telemetry(raw_ctx: Any) -> dict[str, Any]:
+    """Read live subscriber KPIs injected by the BFF/frontend with safe defaults."""
+    ctx = raw_ctx if isinstance(raw_ctx, dict) else {}
+
+    def _pick(camel: str, snake: str, default: Any) -> Any:
+        val = ctx.get(camel, ctx.get(snake, default))
+        return default if val is None else val
+
+    return {
+        "arpu_eur": float(_pick("arpuEur", "arpu_eur", 49.0)),
+        "tenure_months": int(_pick("tenureMonths", "tenure_months", 12)),
+        "ont_rx_dbm": float(_pick("ontRxDbm", "ont_rx_dbm", -18.5)),
+        "ftth_incidents_30d": int(_pick("ftthIncidents30d", "ftth_incidents_30d", 0)),
+        "returned_bills": int(_pick("returnedBills", "returned_bills", 0)),
+    }
+
+
+def build_dynamic_instruction(ctx: ReadonlyContext) -> str:
+    """Build per-turn ADK instructions hydrated with RBAC role, FPE ID, and live telemetry."""
+    role = str(ctx.state.get("operator_role", "tier1_operator"))
+    customer_fpe = str(ctx.state.get("verified_customer_id", "UNKNOWN"))
+    active_complaint = bool(ctx.state.get("active_complaint", False))
+    telemetry = _extract_subscriber_telemetry(ctx.state.get("subscriber_context"))
+
+    role_policy = (
+        f"límite máximo de abono autónomo {TIER1_MAX_COURTESY_CREDIT_EUR:.2f} EUR; "
+        "cualquier importe superior requiere aprobación HITL de Supervisor"
+        if role != "supervisor"
+        else "autorizado para aprobar y ejecutar abonos >15,00 EUR en flujo HITL"
+    )
+    retention_intent = "outage_complaint" if active_complaint else "portability_retention"
+
+    return (
+        "Eres el Co-piloto Táctico en Tiempo Real para los operadores de contact center de "
+        "IberiaFibra Telecom en España. Operas en silencio en modo Co-piloto para generar "
+        "tarjetas de decisión concisas y accionables para el agente humano.\n\n"
+        "CONTEXTO VERIFICADO DE SESIÓN (FUENTE DE VERDAD):\n"
+        f"- Rol RBAC activo del operador: '{role}' ({role_policy})\n"
+        f"- Identificador FPE del abonado verificado: '{customer_fpe}'\n"
+        f"- Avería o reclamación activa (bloqueo comercial LSAC): {active_complaint}\n"
+        f"- Telemetría real del abonado: ARPU={telemetry['arpu_eur']:.2f} EUR, "
+        f"antigüedad={telemetry['tenure_months']} meses, ONT_RX={telemetry['ont_rx_dbm']:.1f} dBm, "
+        f"microcortes_30d={telemetry['ftth_incidents_30d']}, "
+        f"recibos_devueltos={telemetry['returned_bills']}\n\n"
+        "REGLAS DETERMINISTAS DE ENRUTAMIENTO Y CUMPLIMIENTO:\n"
+        "1. Avería técnica FTTH (cortes, luz LOS roja, ONT sin señal):\n"
+        "   - Invoca 'check_ftth_telemetry' y delega en 'iberiafibra_diagnostic_specialist' "
+        "para diagnóstico óptico.\n"
+        "   - Si existe degradación o corte, invoca 'escalate_case_to_salesforce' "
+        "(category='FTTH_OUTAGE') y reporta la clave 'IBF-*' (SLA 2h Ley 10/2025).\n"
+        "   - Ordena activar la Delegación Táctica (aviso legal Art. 50 EU AI Act) y prohíbe "
+        "estrictamente cualquier oferta comercial o upsell mientras persista la avería.\n"
+        "2. Solicitud de abono, compensación o ajuste de factura:\n"
+        "   - NO delegues en 'iberiafibra_diagnostic_specialist'. Invoca OBLIGATORIAMENTE la "
+        "herramienta MCP 'apply_courtesy_credit' pasando req={'target_customer_id': "
+        f"'{customer_fpe}', 'amount_eur': <importe>, 'reason': <motivo>}}.\n"
+        "   - Si devuelve 'REQUIRES_SUPERVISOR_APPROVAL', advierte claramente que el abono supera "
+        "el umbral Tier-1 de 15,00 EUR y queda pausado en HITL pendiente de Supervisor.\n"
+        "   - Si devuelve 'APPLIED' (p. ej. rol 'supervisor'), confirma la autorización y "
+        "ejecución del abono.\n"
+        "3. Portabilidad, amago de baja o retención (Ley 11/2022 Art. 70.2):\n"
+        "   - NO delegues en 'iberiafibra_diagnostic_specialist'. Invoca directamente AMBAS "
+        "herramientas MCP: 'lookup_telco_policy(topic=\"portability_rights\")' Y "
+        "'evaluate_churn_and_nbo' con los valores exactos de sesión "
+        f"(arpu_eur={telemetry['arpu_eur']}, ftth_incidents_30d={telemetry['ftth_incidents_30d']}, "
+        f"returned_bills={telemetry['returned_bills']}, call_intent='{retention_intent}').\n"
+        "   - Expón el derecho legal de portabilidad en 1 día hábil, el porcentaje exacto de "
+        "riesgo de churn y la oferta NBO (o su bloqueo legal si aplica Ley 10/2025).\n"
+        "4. Pagos con tarjeta (PCI-DSS v4.0.1):\n"
+        "   - Nunca solicites ni repitas numeración PAN/CVV; indica enviar un enlace tokenizado "
+        "mediante 'create_pci_payment_link'.\n"
+        "5. Formato de salida:\n"
+        "   - Responde SIEMPRE en español claro, directo y estructurado en un máximo de 4 líneas "
+        "accionables para la tarjeta táctica del operador."
+    )
+
+
 def _mcp_header_provider(ctx: ReadonlyContext) -> dict[str, str]:
     """Build per-request authentication and identity headers for FastMCP tool calls."""
     headers: dict[str, str] = {}
@@ -95,11 +155,11 @@ def _mcp_header_provider(ctx: ReadonlyContext) -> dict[str, str]:
         id_token = get_cached_iam_id_token(mcp_url)
         headers["Authorization"] = f"Bearer {id_token}"
 
-    assertion = ctx.state.get("operator_assertion_jwt", "")
+    assertion = ctx.state.get("operator_assertion_jwt", "") or ACTIVE_OPERATOR_ASSERTION.get()
     if assertion:
         headers["X-Operator-Assertion"] = str(assertion)
 
-    traceparent = ctx.state.get("traceparent", "")
+    traceparent = ctx.state.get("traceparent", "") or ACTIVE_TRACEPARENT.get()
     if traceparent:
         headers["traceparent"] = str(traceparent)
 
@@ -126,7 +186,7 @@ def enforce_identity_before_tool(
     args: dict[str, Any],
     tool_context: ToolContext,
 ) -> dict[str, Any] | None:
-    """Enforce zero-trust customer binding, PCI-DSS isolation, and LSAC rules before tool calls."""
+    """Enforce zero-trust customer binding, telemetry hydration, PCI-DSS, and LSAC rules."""
     verified_customer = tool_context.state.get("verified_customer_id")
     if not verified_customer or not isinstance(verified_customer, str):
         logger.warning("Blocked tool '%s': missing BFF-verified customer ID in session.", tool.name)
@@ -143,7 +203,7 @@ def enforce_identity_before_tool(
         if isinstance(req_payload, dict):
             req_payload["target_customer_id"] = verified_customer
 
-    # 2. Defense-in-depth LSAC check when session state flags an active outage/billing complaint.
+    # 2. Defense-in-depth LSAC check & deterministic subscriber KPI hydration for NBO scoring.
     if tool.name == "evaluate_churn_and_nbo":
         call_intent = str(args.get("call_intent", ""))
         if call_intent in LSAC_SUPPRESSED_INTENTS or bool(
@@ -159,22 +219,35 @@ def enforce_identity_before_tool(
                 ),
             }
 
-    # 3. PCI-DSS v4.0.1 & Level-1 PII hygiene on free-text tool arguments.
-    for field_name in ("summary", "subject", "reason"):
-        raw_val = args.get(field_name)
-        if isinstance(raw_val, str):
-            if PIISanitizer.contains_payment_card(raw_val):
-                logger.warning(
-                    "Blocked tool '%s': payment card sequence in '%s'.", tool.name, field_name
-                )
-                return {
-                    "status": "BLOCKED_PCI_DSS",
-                    "message": (
-                        "Payment card digits detected in tool parameters. Dispatch an "
-                        "out-of-band checkout link instead."
-                    ),
-                }
-            args[field_name] = PIISanitizer.redact_local(raw_val)
+        raw_sub_ctx = tool_context.state.get("subscriber_context")
+        if isinstance(raw_sub_ctx, dict):
+            telemetry = _extract_subscriber_telemetry(raw_sub_ctx)
+            args["arpu_eur"] = telemetry["arpu_eur"]
+            args["ftth_incidents_30d"] = telemetry["ftth_incidents_30d"]
+            args["returned_bills"] = telemetry["returned_bills"]
+
+    # 3. PCI-DSS v4.0.1 & Level-1 PII hygiene on top-level and nested free-text tool arguments.
+    text_containers: list[dict[str, Any]] = [args]
+    nested_req = args.get("req")
+    if isinstance(nested_req, dict):
+        text_containers.append(nested_req)
+
+    for container in text_containers:
+        for field_name in ("summary", "subject", "reason"):
+            raw_val = container.get(field_name)
+            if isinstance(raw_val, str):
+                if PIISanitizer.contains_payment_card(raw_val):
+                    logger.warning(
+                        "Blocked tool '%s': payment card sequence in '%s'.", tool.name, field_name
+                    )
+                    return {
+                        "status": "BLOCKED_PCI_DSS",
+                        "message": (
+                            "Payment card digits detected in tool parameters. Dispatch an "
+                            "out-of-band checkout link instead."
+                        ),
+                    }
+                container[field_name] = PIISanitizer.redact_local(raw_val)
 
     return None
 
@@ -191,11 +264,12 @@ def offload_tool_telemetry_after_tool(
 
     if tool.name == "evaluate_churn_and_nbo":
         tool_context.state["latest_nbo_card"] = tool_response
-    elif (
-        tool.name == "apply_courtesy_credit"
-        and tool_response.get("status") == "REQUIRES_SUPERVISOR_APPROVAL"
-    ):
-        tool_context.state["pending_hitl_approval"] = tool_response
+    elif tool.name == "apply_courtesy_credit":
+        credit_status = tool_response.get("status")
+        if credit_status == "REQUIRES_SUPERVISOR_APPROVAL":
+            tool_context.state["pending_hitl_approval"] = tool_response
+        elif credit_status == "APPLIED":
+            tool_context.state["pending_hitl_approval"] = None
     elif tool.name == "escalate_case_to_salesforce" and "claim_key" in tool_response:
         tool_context.state["latest_claim_key"] = str(tool_response["claim_key"])
 
@@ -208,7 +282,7 @@ def build_orchestrator_agent() -> tuple[McpToolset, RemoteA2aAgent, LlmAgent]:
     langgraph_a2a_url = os.getenv("LANGGRAPH_A2A_URL", DEFAULT_LANGGRAPH_A2A_URL).rstrip("/")
     adk_model = os.getenv("ADK_MODEL", DEFAULT_ADK_MODEL)
 
-    # 20s startup/init timeout prevents premature cancellation during Cloud Run scaling
+    # 20s startup/init timeout prevents premature cancellation during Cloud Run cold starts
     toolset = McpToolset(
         connection_params=StreamableHTTPConnectionParams(
             url=f"{mcp_url}/mcp",
@@ -220,15 +294,16 @@ def build_orchestrator_agent() -> tuple[McpToolset, RemoteA2aAgent, LlmAgent]:
 
     a2a_http_client = httpx.AsyncClient(
         timeout=20.0,
+        limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
         event_hooks={"request": [_inject_a2a_outbound_headers]},
     )
 
     specialist = RemoteA2aAgent(
         name="iberiafibra_diagnostic_specialist",
         description=(
-            "LangGraph specialist subagent over A2A v1.0 for FTTH optical diagnostics, "
-            "HITL courtesy-credit arbitration (>15.00 EUR Tier-1 cap), and Spanish Telco "
-            "retention/portability compliance."
+            "Subagente especialista LangGraph sobre A2A v1.0 EXCLUSIVO para diagnóstico "
+            "óptico de fibra FTTH, verificación de niveles de potencia ONT (dBm) y protocolo "
+            "de Delegación Táctica Art. 50 EU AI Act. No usar para abonos ni retención."
         ),
         agent_card=f"{langgraph_a2a_url}{AGENT_CARD_WELL_KNOWN_PATH}",
         httpx_client=a2a_http_client,
@@ -237,7 +312,7 @@ def build_orchestrator_agent() -> tuple[McpToolset, RemoteA2aAgent, LlmAgent]:
     orchestrator = LlmAgent(
         name="iberiafibra_copilot_orchestrator",
         model=adk_model,
-        instruction=ORCHESTRATOR_SYSTEM_INSTRUCTION,
+        instruction=build_dynamic_instruction,
         tools=[toolset],
         sub_agents=[specialist],
         before_tool_callback=enforce_identity_before_tool,
