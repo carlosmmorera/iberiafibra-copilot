@@ -238,6 +238,19 @@ export const App: React.FC = () => {
     ws.onopen = () => {
       setVoiceState("CONNECTED");
       setVoiceDetail("Canal dúplex activo (Shadow Copilot listo)");
+      ws.send(
+        JSON.stringify({
+          type: "set_subscriber_context",
+          context: {
+            arpuEur: subscriber.arpuEur,
+            tenureMonths: subscriber.tenureMonths,
+            ontRxDbm: subscriber.ontRxDbm,
+            ftthIncidents30d: subscriber.ftthIncidents30d,
+            returnedBills: subscriber.returnedBills,
+            oltNode: subscriber.oltNode,
+          },
+        })
+      );
     };
 
     ws.onerror = () => {
