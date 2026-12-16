@@ -24,6 +24,7 @@ import os
 import re
 import time
 import uuid
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any, Final
 
@@ -60,7 +61,7 @@ _oidc_token_cache: dict[str, tuple[str, float]] = {}
 
 
 @asynccontextmanager
-async def _lifespan(_app: FastAPI):
+async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """Manage shared async HTTP connection pool across worker requests."""
     global _http_client
     _http_client = httpx.AsyncClient(
