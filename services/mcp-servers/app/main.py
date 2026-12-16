@@ -530,9 +530,7 @@ async def escalate_case_to_salesforce(
                 )
             finally:
                 if session_id is not None:
-                    asyncio.create_task(
-                        _cleanup_agentforce_session(client, session_id, sf_headers)
-                    )
+                    asyncio.create_task(_cleanup_agentforce_session(client, session_id, sf_headers))
 
         try:
             rest_resp = await client.post(

@@ -335,7 +335,7 @@ async def _invoke_mcp_tool(
     tool_name: str,
     arguments: dict[str, Any],
     identity: OperatorIdentity,
-    timeout: httpx.Timeout,
+    http_timeout: httpx.Timeout,
 ) -> dict[str, Any]:
     """Execute a JSON-RPC 2.0 tool call against FastMCP with IAM + Operator JWT auth."""
     mcp_url = os.getenv("MCP_BILLING_CRM_URL", "").strip().rstrip("/")
@@ -372,7 +372,7 @@ async def _invoke_mcp_tool(
             f"{mcp_url}/mcp",
             headers=headers,
             json=rpc_payload,
-            timeout=timeout,
+            timeout=http_timeout,
         )
         resp.raise_for_status()
         return _extract_mcp_tool_json(resp.text)
@@ -398,7 +398,7 @@ async def _query_ftth_stability_via_mcp(
             tool_name="check_ftth_telemetry",
             arguments={"target_customer_id": customer_fpe_id},
             identity=identity,
-            timeout=httpx.Timeout(connect=3.0, read=8.0, write=5.0, pool=3.0),
+            http_timeout=httpx.Timeout(connect=3.0, read=8.0, write=5.0, pool=3.0),
         )
         if parsed.get("mode") == "SKIPPED_NO_MCP_CONFIG":
             return {
@@ -456,7 +456,7 @@ async def _create_salesforce_case_via_mcp(
             "category": sf_category,
         },
         identity=identity,
-        timeout=httpx.Timeout(connect=4.0, read=40.0, write=5.0, pool=4.0),
+        http_timeout=httpx.Timeout(connect=4.0, read=40.0, write=5.0, pool=4.0),
     )
 
     if parsed.get("mode") == "SKIPPED_NO_MCP_CONFIG":
@@ -512,7 +512,8 @@ async def handle_call_ended(envelope: PubSubPushEnvelope, request: Request) -> d
             ) from exc
 
         logger.info(
-            "Zero-ACW Salesforce case persisted for session '%s' | mode=%s | claim_key=%s | case_id=%s",
+            "Zero-ACW Salesforce case persisted for session '%s' | mode=%s | claim_key=%s | "
+            "case_id=%s",
             call_event.session_id,
             crm_result.get("mode"),
             crm_result.get("claim_key", claim_key),
@@ -567,7 +568,8 @@ async def verify_fcr_24h(payload: VerifyFcrTaskPayload, request: Request) -> dic
         fcr_verified = bool(telemetry_audit.get("fcr_verified", True))
 
         logger.info(
-            "24h FCR audit completed for session '%s' | claim_key=%s | fcr_verified=%s | gdpr_purged=True",
+            "24h FCR audit completed for session '%s' | claim_key=%s | fcr_verified=%s | "
+            "gdpr_purged=True",
             payload.session_id,
             payload.claim_key,
             fcr_verified,
